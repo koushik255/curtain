@@ -57,8 +57,16 @@ RESULTS = 20
 # for 10) and a miss ~450 ms more (~670 ms for 40; SIFT is ~50 ms per uncached
 # frame, align.frame_features caches them).
 # Override with CURTAIN_ALIGN_CANDIDATES.
+ALIGN_FAST = int(os.environ.get("CURTAIN_ALIGN_FAST", 4))
 ALIGN_FIRST = 10
 ALIGN_CANDIDATES = int(os.environ.get("CURTAIN_ALIGN_CANDIDATES", 40))
+# Fast-first query cascade: try the 5-view base reading with smaller nprobe/candidates
+# first; if SIFT confirms a frame, refine and return immediately (~2-3x faster).
+# Otherwise fall back to all readings + full FAISS + top-40 SIFT + DINOv2 scene search.
+FAST_CASCADE = os.environ.get("CURTAIN_FAST_CASCADE", "1") != "0"
+FAST_NPROBE = int(os.environ.get("CURTAIN_FAST_NPROBE", 32))
+FAST_CANDIDATES = int(os.environ.get("CURTAIN_FAST_CANDIDATES", 256))
+FAST_STRONG_POINTS = 25
 # Scene search (rcmindex/scene_search.py): after the confirmed matches, the
 # films with the most similar scene, for screenshots of moments we don't have
 # (stills, other angles). Off unless CURTAIN_SCENE_INDEX names an index folder;
@@ -242,6 +250,121 @@ class TrainedSearchEngine:
         decoded = time.perf_counter()
         yield {"type": "stage", "stage": "decoded", "elapsed_ms": (decoded - started) * 1000}
 
+        # Overlap query SIFT extraction with embedding + FAISS search.
+        query_future = align_pool.submit(align.features, np.asarray(image.convert("L")))
+        embed_cache: dict[int, np.ndarray] = {}
+        align_cache: dict[int, tuple] = {}
+
+        if FAST_CASCADE:
+            t_e0 = time.perf_counter()
+            fast_sets = tile_search.fast_query_sets(image)
+            fast_readings = self.embed_sets(fast_sets, embed_cache)
+            embed_s = time.perf_counter() - t_e0
+            yield {
+                "type": "stage",
+                "stage": "embedded",
+                "elapsed_ms": (time.perf_counter() - started) * 1000,
+                "embedding_ms": embed_s * 1000,
+                "model": self.backbone_label,
+            }
+
+            t_s0 = time.perf_counter()
+            if shots:
+                found = tile_search.search(self.search_index, fast_readings, candidates=FAST_CANDIDATES,
+                                           top=SHOT_FRAMES, nprobe=FAST_NPROBE)
+                found = tile_search.by_shot(self.search_index, found)[:ALIGN_CANDIDATES]
+            else:
+                found = tile_search.search(self.search_index, fast_readings, candidates=FAST_CANDIDATES,
+                                           top=ALIGN_CANDIDATES, nprobe=FAST_NPROBE)
+            search_s = time.perf_counter() - t_s0
+
+            t_a0 = time.perf_counter()
+            query = query_future.result()
+            alignments = self.align_candidates(query, found, cache=align_cache, stop_at_first=True)
+            confirmed_fast = any(a[0] >= FAST_STRONG_POINTS for a in alignments)
+            if confirmed_fast:
+                order = align.rerank(found[:len(alignments)], alignments)
+                order += range(len(alignments), len(found))
+                ranked = self.refine(
+                    query,
+                    [(*found[i], alignments[i] if i < len(alignments) else None) for i in order],
+                    fast_readings,
+                    cache=align_cache,
+                )
+                if shots:
+                    ranked = tile_search.by_shot(self.search_index, ranked)
+                ranked = ranked[:RESULTS]
+                align_s = time.perf_counter() - t_a0
+            else:
+                align_s = time.perf_counter() - t_a0
+                # Fall back to full readings + full FAISS + top-40 SIFT + scene search,
+                # reusing embeddings and SIFT alignments already computed in Pass 1.
+                t_e1 = time.perf_counter()
+                extra_sets: list[list[Image.Image]] = []
+                trimmed = fast_sets[1][0] if len(fast_sets) > 1 else image
+                for r in ([image] if trimmed is image else [image, trimmed]):
+                    if parts := tile_search.strips(r):
+                        extra_sets.append([r, *parts])
+                if tile_search.COLOUR_READING:
+                    balanced = tile_search.levels(image)
+                    extra_sets.append([balanced, *tile_search.pieces(balanced)])
+                extra_sets.append([image, *tile_search.grid(image)])
+                readings = fast_readings + self.embed_sets(extra_sets, embed_cache)
+                embed_s += time.perf_counter() - t_e1
+
+                t_s1 = time.perf_counter()
+                if shots:
+                    found = tile_search.search(self.search_index, readings, top=SHOT_FRAMES)
+                    found = tile_search.by_shot(self.search_index, found)[:ALIGN_CANDIDATES]
+                else:
+                    found = tile_search.search(self.search_index, readings, top=ALIGN_CANDIDATES)
+                search_s += time.perf_counter() - t_s1
+
+                t_a1 = time.perf_counter()
+                alignments = self.align_candidates(query, found, cache=align_cache)
+                order = align.rerank(found[:len(alignments)], alignments)
+                order += range(len(alignments), len(found))
+                ranked = self.refine(
+                    query,
+                    [(*found[i], alignments[i] if i < len(alignments) else None) for i in order],
+                    readings,
+                    cache=align_cache,
+                )
+                if shots:
+                    ranked = tile_search.by_shot(self.search_index, ranked)
+                if self.scene is not None:
+                    ranked = self.with_scenes(image, ranked)
+                ranked = ranked[:RESULTS]
+                align_s += time.perf_counter() - t_a1
+
+            finished = time.perf_counter()
+            yield {
+                "type": "progress",
+                "stage": "searching",
+                "processed": self.vectors,
+                "total": self.vectors,
+                "percent": 100.0,
+                "retrieval_ms": search_s * 1000,
+                "frames_per_second": len(self.records) / max(search_s, 1e-6),
+            }
+            results = [self.public_result(*entry[:3], image.size, shots=shots, scene=len(entry) > 3) for entry in ranked]
+            top = results[0] if results else None
+            yield {
+                "type": "result",
+                "result": top,
+                "results": results,
+                "weak": not top or (not top.get("confirmed") and top["score"] < WEAK_SCORE),
+                "timings": {
+                    "decode_ms": (decoded - started) * 1000,
+                    "embedding_ms": embed_s * 1000,
+                    "comparison_ms": search_s * 1000,
+                    "alignment_ms": align_s * 1000,
+                    "server_total_ms": (finished - started) * 1000,
+                    "cascade": "fast" if confirmed_fast else "full",
+                },
+            }
+            return
+
         readings = self.embed_query(image)
         embedded = time.perf_counter()
         yield {
@@ -252,7 +375,7 @@ class TrainedSearchEngine:
             "model": self.backbone_label,
         }
 
-        ranked, searched = self.rank(image, readings, shots)
+        ranked, searched = self.rank(image, readings, shots, query=query_future.result())
         finished = time.perf_counter()
         yield {
             "type": "progress",
@@ -280,35 +403,46 @@ class TrainedSearchEngine:
             },
         }
 
+    def embed_sets(self, sets: list[list[Image.Image]], cache: dict[int, np.ndarray] | None = None) -> list[np.ndarray]:
+        views = [view for reading in sets for view in reading]
+        unique: dict[int, Image.Image] = {}
+        for view in views:
+            vid = id(view)
+            if (cache is None or vid not in cache) and vid not in unique:
+                unique[vid] = view
+        if unique:
+            tensor = torch.stack([self.transform(view) for view in unique.values()])
+            tensor = tensor.to(self.device, memory_format=torch.channels_last)
+            with torch.inference_mode():
+                # On CPU, large view batches (e.g. 19 views -> 43 MiB conv1 output)
+                # spill L3 cache and trigger tens of thousands of mmap page faults.
+                # Micro-batching by 8 keeps intermediate activations L3-resident.
+                if self.device.type == "cpu" and len(tensor) > 8:
+                    raw = torch.cat([self.model(tensor[i:i + 8]) for i in range(0, len(tensor), 8)], dim=0)
+                elif self.device.type == "cuda":
+                    with torch.autocast("cuda", dtype=torch.float16):
+                        raw = self.model(tensor)
+                else:
+                    raw = self.model(tensor)
+                embedded = normalize_rows(raw.float().cpu().numpy())
+            if cache is None:
+                cache = {}
+            for key, vec in zip(unique, embedded):
+                cache[key] = vec
+        queries = np.stack([cache[id(view)] for view in views])
+        bounds = np.cumsum([0, *map(len, sets)])
+        return [queries[start:end] for start, end in zip(bounds, bounds[1:])]
+
     def embed_query(self, image: Image.Image) -> list[np.ndarray]:
         # The whole query plus four overlapping pieces (a crop that covers only
         # part of a frame still matches that frame's tiles piece by piece), and
         # where they apply the query with letterbox bars trimmed and a sliver as
         # frame-shaped strips, then with auto levels and with a 3x3 grid of
         # pieces; each is one reading, embedded in one batch.
-        sets = tile_search.query_sets(image)
-        views = [view for reading in sets for view in reading]
-        unique = {id(view): view for view in views}  # the upload itself is in several readings
-        tensor = torch.stack([self.transform(view) for view in unique.values()])
-        tensor = tensor.to(self.device, memory_format=torch.channels_last)
-        with torch.inference_mode():
-            # On CPU, large view batches (e.g. 19 views -> 43 MiB conv1 output)
-            # spill L3 cache and trigger tens of thousands of mmap page faults.
-            # Micro-batching by 8 keeps intermediate activations L3-resident.
-            if self.device.type == "cpu" and len(tensor) > 8:
-                raw = torch.cat([self.model(tensor[i:i + 8]) for i in range(0, len(tensor), 8)], dim=0)
-            elif self.device.type == "cuda":
-                with torch.autocast("cuda", dtype=torch.float16):
-                    raw = self.model(tensor)
-            else:
-                raw = self.model(tensor)
-            queries = normalize_rows(raw.float().cpu().numpy())
-        row = {key: i for i, key in enumerate(unique)}
-        queries = queries[[row[id(view)] for view in views]]
-        bounds = np.cumsum([0, *map(len, sets)])
-        return [queries[start:end] for start, end in zip(bounds, bounds[1:])]
+        return self.embed_sets(tile_search.query_sets(image))
 
-    def rank(self, image: Image.Image, readings: list[np.ndarray], shots: bool = False) -> tuple[list[tuple], float]:
+    def rank(self, image: Image.Image, readings: list[np.ndarray], shots: bool = False,
+             query: align.Features | None = None) -> tuple[list[tuple], float]:
         # The results, best first, as (frame, score, alignment or None), and
         # when the FAISS search (before alignment) finished.
         if shots:
@@ -318,7 +452,8 @@ class TrainedSearchEngine:
             found = tile_search.search(self.search_index, readings, top=ALIGN_CANDIDATES)
         searched = time.perf_counter()
 
-        query = align.features(np.asarray(image.convert("L")))
+        if query is None:
+            query = align.features(np.asarray(image.convert("L")))
         alignments = self.align_candidates(query, found)
         order = align.rerank(found[:len(alignments)], alignments)
         order += range(len(alignments), len(found))
@@ -365,16 +500,34 @@ class TrainedSearchEngine:
         frame = align.frame_features(path)
         return (*align.align(query, frame), frame.size)
 
+    def _locate_batch(self, query: align.Features, indices: list[int],
+                      cache: dict[int, tuple] | None = None) -> list[tuple]:
+        if cache is None:
+            return list(align_pool.map(partial(self.locate, query), indices))
+        missing = [idx for idx in indices if idx not in cache]
+        if missing:
+            for idx, res in zip(missing, align_pool.map(partial(self.locate, query), missing)):
+                cache[idx] = res
+        return [cache[idx] for idx in indices]
+
     def align_candidates(self, query: align.Features, found: list[tuple[int, float]],
-                         first: int = ALIGN_FIRST) -> list[tuple]:
-        # locate() for the first `first` candidates, then the rest of found if
-        # none of those is confirmed; one entry per candidate checked.
-        alignments = list(align_pool.map(partial(self.locate, query), [index for index, _ in found[:first]]))
-        if not any(a[0] >= align.VERIFIED_POINTS for a in alignments):
-            alignments += align_pool.map(partial(self.locate, query), [index for index, _ in found[first:]])
+                         first: int = ALIGN_FIRST, cache: dict[int, tuple] | None = None,
+                         stop_at_first: bool = False) -> list[tuple]:
+        # Tiered SIFT alignment: check the top ALIGN_FAST candidates first; if
+        # any is a strong match (>= FAST_STRONG_POINTS), skip the rest. Otherwise
+        # check up to `first`, and (unless stop_at_first) fall back to all `found`.
+        fast = min(ALIGN_FAST, first, len(found))
+        alignments = self._locate_batch(query, [index for index, _ in found[:fast]], cache)
+        if any(a[0] >= FAST_STRONG_POINTS for a in alignments):
+            return alignments
+        if first > fast and len(found) > fast:
+            alignments += self._locate_batch(query, [index for index, _ in found[fast:first]], cache)
+        if not stop_at_first and not any(a[0] >= align.VERIFIED_POINTS for a in alignments):
+            alignments += self._locate_batch(query, [index for index, _ in found[first:]], cache)
         return alignments
 
-    def refine(self, query: align.Features, ranked: list[tuple], readings: list[np.ndarray]) -> list[tuple]:
+    def refine(self, query: align.Features, ranked: list[tuple], readings: list[np.ndarray],
+               cache: dict[int, tuple] | None = None) -> list[tuple]:
         # ranked: (frame, score, alignment or None), best first. A confirmed
         # first frame is the right shot, but at 2 fps its neighbours look
         # nearly the same and FAISS often puts one of them first: align the
@@ -392,7 +545,7 @@ class TrainedSearchEngine:
         if new:
             best = tile_search.rescore(self.search_index, readings, np.array(new)).max(axis=0)
             scores = dict(zip(new, best.tolist()))
-        for f, alignment in zip(todo, align_pool.map(partial(self.locate, query), todo)):
+        for f, alignment in zip(todo, self._locate_batch(query, todo, cache)):
             known[f] = (f, known[f][1] if f in known else scores[f], alignment)
         best = max(near, key=lambda f: (known[f][2][0], f == first))
         return [known[best]] + [entry for entry in ranked if entry[0] != best]

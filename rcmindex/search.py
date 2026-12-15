@@ -156,6 +156,16 @@ def grid(image: Image.Image, n: int = 3, size: float = 0.45) -> list[Image.Image
 COLOUR_READING = os.environ.get("CURTAIN_COLOUR_READING", "1") != "0"
 
 
+def fast_query_sets(image: Image.Image) -> list[list[Image.Image]]:
+    """Minimal fast-pass readings: the upload + 4 overlapping corner pieces
+    (plus trimmed bars only when letterboxing is detected)."""
+    sets = [[image, *pieces(image)]]
+    trimmed = trim_bars(image)
+    if trimmed is not image:
+        sets.append([trimmed, *pieces(trimmed)])
+    return sets
+
+
 def query_sets(image: Image.Image, colour: bool = COLOUR_READING, finer: bool = True) -> list[list[Image.Image]]:
     """Readings of one query, each a list of images to embed with the whole
     first: as uploaded with its corner pieces; then, only where they apply,
@@ -408,7 +418,7 @@ def neighbours(engine: dict, frames: np.ndarray, reach: int = NEIGHBOURS) -> np.
 
 
 def candidate_frames(engine: dict, queries: np.ndarray | list[np.ndarray],
-                     count: int = CANDIDATES) -> tuple[np.ndarray, np.ndarray]:
+                     count: int = CANDIDATES, nprobe: int | None = None) -> tuple[np.ndarray, np.ndarray]:
     """(frame ids, exact scores): the frames of the count FAISS tiles per
     query image, plus the neighbours of the best NEIGHBOUR_TOP of them. Given
     several readings of a query (query_sets), every candidate is scored for
@@ -417,7 +427,22 @@ def candidate_frames(engine: dict, queries: np.ndarray | list[np.ndarray],
     vectors are read once (~2x faster than a search per reading, 4 readings)."""
     readings = queries if isinstance(queries, list) else [queries]
     readings = [np.ascontiguousarray(q, dtype=np.float32) for q in readings]
-    _, ids = engine["index"].search(np.concatenate(readings), count)  # one batch for all views
+    # Deduplicate identical query vectors across readings (e.g. the whole image
+    # shared by the 4-piece, 3x3 grid, and strip readings) before FAISS lookup.
+    all_q = np.concatenate(readings)
+    seen_q: set[bytes] = set()
+    unique_rows = []
+    for row in all_q:
+        key = row.tobytes()
+        if key not in seen_q:
+            seen_q.add(key)
+            unique_rows.append(row)
+    unique_q = np.ascontiguousarray(unique_rows, dtype=np.float32)
+    if nprobe is not None:
+        params = faiss.SearchParametersIVF(nprobe=nprobe)
+        _, ids = engine["index"].search(unique_q, count, params=params)
+    else:
+        _, ids = engine["index"].search(unique_q, count)
     frames = active_frames(engine, np.unique(ids[ids >= 0] // engine["stride"]))
     if len(frames) == 0:
         return frames, np.empty(0, dtype=np.float32)
@@ -430,12 +455,12 @@ def candidate_frames(engine: dict, queries: np.ndarray | list[np.ndarray],
 
 
 def search(engine: dict, queries: np.ndarray | list[np.ndarray], candidates: int = CANDIDATES,
-           top: int = 5) -> list[tuple[int, float]]:
+           top: int = 5, nprobe: int | None = None) -> list[tuple[int, float]]:
     """queries: [q, 128] unit vectors for one search, the whole query image
     first, then its pieces; or a list of those, one per reading (query_sets).
     Returns [(frame id, score)] best first."""
     if not isinstance(queries, list):
         queries = np.ascontiguousarray(queries, dtype=np.float32)
-    frames, score = candidate_frames(engine, queries, candidates)
+    frames, score = candidate_frames(engine, queries, candidates, nprobe=nprobe)
     order = np.argsort(-score)[:top]
     return [(int(frames[i]), float(score[i])) for i in order]
