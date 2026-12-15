@@ -109,7 +109,9 @@ def build_ondisk(trained, movies: list, total: int, out: Path, args) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--lists", type=int, default=16384)
-    parser.add_argument("--pq", type=int, default=32, help="bytes per vector")
+    parser.add_argument("--pq", type=int, default=32, help="PQ subquantizers (bytes/vec for 8-bit, or /2 for --fastscan)")
+    parser.add_argument("--fastscan", action="store_true",
+                        help="use 4-bit PQ FastScan (PQ{pq}x4fs) for AVX2 SIMD scanning and half the code size")
     parser.add_argument("--train-frames", type=int, default=30_000)
     # Another model's arrays and index go in their own folders, so the site's
     # .local/faiss and the old arrays stay untouched until it switches.
@@ -131,12 +133,20 @@ def main() -> None:
         movies.append({"movie": movie, "first": first, "frames": count,
                        "tiles": str(files["4"]), "global": str(files["1"])})
         first += count
+    pq_spec = f"PQ{args.pq}x4fs" if args.fastscan else f"PQ{args.pq}"
+    index_filename = f"tiles4-global-ivf{args.lists}-pq{args.pq}{'x4fs' if args.fastscan else ''}.faiss"
+    if args.ondisk and args.fastscan:
+        raise SystemExit("--ondisk is not needed with --fastscan (FastScan .faiss files support IO_FLAG_MMAP directly).")
+
     total = first * 50
     note(f"{len(movies)} movies, {first:,} frames, {total:,} vectors")
-    (out / "catalog.json").write_text(json.dumps({"movies": movies, "names": names, "views": 49,
-                                                  "global_view": GLOBAL_VIEW, "id_stride": 64}))
+    (out / "catalog.json").write_text(json.dumps({
+        "movies": movies, "names": names, "views": 49,
+        "global_view": GLOBAL_VIEW, "id_stride": 64,
+        "index": f"{index_filename[:-6]}.ondisk.faiss" if args.ondisk else index_filename,
+    }))
 
-    index = faiss.index_factory(128, f"IVF{args.lists}_HNSW32,PQ{args.pq}", faiss.METRIC_INNER_PRODUCT)
+    index = faiss.index_factory(128, f"IVF{args.lists}_HNSW32,{pq_spec}", faiss.METRIC_INNER_PRODUCT)
     rng = np.random.default_rng(0)
     sample = []
     for m in movies:
@@ -162,7 +172,7 @@ def main() -> None:
             added += len(ids)
         if number % 10 == 0 or number == len(movies):
             note(f"added {number}/{len(movies)} movies, {added:,}/{total:,} vectors")
-    path = out / f"tiles4-global-ivf{args.lists}-pq{args.pq}.faiss"
+    path = out / index_filename
     faiss.write_index(index, str(path))
     note(f"wrote {path} ({path.stat().st_size / 1e9:.1f} GB)")
 

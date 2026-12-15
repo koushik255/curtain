@@ -291,7 +291,20 @@ def load(directory: Path = FAISS_DIR, nprobe: int = 64) -> dict:
             resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
         except ValueError:
             pass
-    index = faiss.read_index(str(directory / INDEX_NAME), faiss.IO_FLAG_READ_ONLY)
+    index_name = catalog.get("index", INDEX_NAME)
+    index_path = directory / index_name
+    if not index_path.exists():
+        index_path = directory / INDEX_NAME
+    # OnDiskInvertedLists (.ondisk.faiss) must be opened with IO_FLAG_READ_ONLY
+    # (IO_FLAG_MMAP segfaults on it in faiss 1.15.1); single-file FastScan
+    # (.faiss) indexes support IO_FLAG_MMAP natively (or full RAM if CURTAIN_FAISS_MMAP=0).
+    if index_path.name.endswith(".ondisk.faiss"):
+        io_flags = faiss.IO_FLAG_READ_ONLY
+    elif os.environ.get("CURTAIN_FAISS_MMAP", "1") != "0":
+        io_flags = faiss.IO_FLAG_MMAP | faiss.IO_FLAG_READ_ONLY
+    else:
+        io_flags = 0
+    index = faiss.read_index(str(index_path), io_flags)
     faiss.extract_index_ivf(index).nprobe = nprobe
     names = FrameNames(movies, catalog.pop("names"))
     excluded = json.loads(EXCLUSIONS_FILE.read_text())
