@@ -331,15 +331,14 @@ class TrainedSearchEngine:
         return ranked[:RESULTS], searched
 
     def with_scenes(self, image: Image.Image, ranked: list[tuple]) -> list[tuple]:
-        # The confirmed matches, then one frame of each film the scene search
-        # ranks highest (marked "scene"), then the rest of the frame matches.
-        # A weak confirmed match (under WEAK_POINTS) whose film isn't among the
-        # scene's top 3 is usually the wrong film (a shared set or texture):
-        # then the scene's best film goes first and that match second
-        # (benchmarks/scene_variants.py: web misses' #1 69 -> 86, online-v1 414 -> 415).
+        # Confirmed frame matches stay first (and skip running DINOv2 on CPU,
+        # saving ~700 ms). When SIFT couldn't confirm a frame (e.g. production
+        # stills or other angles), append DINOv2 scene matches—putting them
+        # first only when the frame matcher itself has low confidence.
         confirmed = [e for e in ranked if e[2] and e[2][0] >= align.VERIFIED_POINTS]
+        if confirmed:
+            return ranked
         scenes = [s for s in self.scene.search(image, top=RESULTS + 5) if s[0] in self.film_source]
-        scene_films = list(dict.fromkeys(canonical(s[0]) for s in scenes))
         out, shown = [], set()
 
         def add_scene(film: str, score: float, frame_file: str) -> None:
@@ -350,15 +349,13 @@ class TrainedSearchEngine:
                 out.append((index, score, None, "scene"))
                 shown.add(canonical(film))
 
-        if confirmed and scenes and confirmed[0][2][0] < WEAK_POINTS \
-                and self.records[confirmed[0][0]]["movie"] not in scene_films[:3]:
-            add_scene(*scenes[0])
-        for e in confirmed:
+        strong = [e for e in ranked if e[1] >= WEAK_SCORE]
+        for e in strong:
             out.append(e)
-            shown.add(self.records[e[0]]["movie"])
+            shown.add(canonical(self.records[e[0]]["movie"]))
         for s in scenes:
             add_scene(*s)
-        return out + [e for e in ranked if e not in confirmed and self.records[e[0]]["movie"] not in shown]
+        return out + [e for e in ranked if e not in strong and canonical(self.records[e[0]]["movie"]) not in shown]
 
     def locate(self, query: align.Features, index: int) -> tuple:
         # Where the upload sits in a frame: (agreeing points, matrix or None, frame size).
