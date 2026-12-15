@@ -57,7 +57,7 @@ RESULTS = 20
 # for 10) and a miss ~450 ms more (~670 ms for 40; SIFT is ~50 ms per uncached
 # frame, align.frame_features caches them).
 # Override with CURTAIN_ALIGN_CANDIDATES.
-ALIGN_FAST = int(os.environ.get("CURTAIN_ALIGN_FAST", 4))
+ALIGN_FAST = int(os.environ.get("CURTAIN_ALIGN_FAST", 2))
 ALIGN_FIRST = 10
 ALIGN_CANDIDATES = int(os.environ.get("CURTAIN_ALIGN_CANDIDATES", 40))
 # Fast-first query cascade: try the 5-view base reading with smaller nprobe/candidates
@@ -65,7 +65,8 @@ ALIGN_CANDIDATES = int(os.environ.get("CURTAIN_ALIGN_CANDIDATES", 40))
 # Otherwise fall back to all readings + full FAISS + top-40 SIFT + DINOv2 scene search.
 FAST_CASCADE = os.environ.get("CURTAIN_FAST_CASCADE", "1") != "0"
 FAST_NPROBE = int(os.environ.get("CURTAIN_FAST_NPROBE", 32))
-FAST_CANDIDATES = int(os.environ.get("CURTAIN_FAST_CANDIDATES", 256))
+FAST_CANDIDATES = int(os.environ.get("CURTAIN_FAST_CANDIDATES", 128))
+FAST_NEIGHBOUR_TOP = int(os.environ.get("CURTAIN_FAST_NEIGHBOUR_TOP", 10))
 FAST_STRONG_POINTS = 25
 # Scene search (rcmindex/scene_search.py): after the confirmed matches, the
 # films with the most similar scene, for screenshots of moments we don't have
@@ -131,6 +132,21 @@ class TrainedSearchEngine:
         self.device = torch.device(device)
         self.model = CurtainEncoder.from_checkpoint(checkpoint, self.device).fuse_for_inference()
         self.backbone_label = BACKBONE_LABELS.get(self.model.backbone_name, self.model.backbone_name)
+        self.ort_session = None
+        self.ort_input_name = None
+        onnx_path = checkpoint.with_name("query.onnx")
+        if self.device.type == "cpu" and onnx_path.is_file() and os.environ.get("CURTAIN_USE_ORT", "1") != "0":
+            try:
+                import onnxruntime as ort
+                so = ort.SessionOptions()
+                # Physical cores avoid AVX2 L1/L2 hyperthread contention (~2x faster than logical threads).
+                so.intra_op_num_threads = max(1, (os.cpu_count() or 8) // 2)
+                so.inter_op_num_threads = 1
+                so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                self.ort_session = ort.InferenceSession(str(onnx_path), so, providers=["CPUExecutionProvider"])
+                self.ort_input_name = self.ort_session.get_inputs()[0].name
+            except Exception:
+                self.ort_session = None
         self.transform = reference_transform(self.model.image_size)
         checkpoint_hash = hashlib.sha256(checkpoint.read_bytes()).hexdigest()
         split = load_split(checkpoint, checkpoint_hash, PROJECT_ROOT)
@@ -271,11 +287,11 @@ class TrainedSearchEngine:
             t_s0 = time.perf_counter()
             if shots:
                 found = tile_search.search(self.search_index, fast_readings, candidates=FAST_CANDIDATES,
-                                           top=SHOT_FRAMES, nprobe=FAST_NPROBE)
+                                           top=SHOT_FRAMES, nprobe=FAST_NPROBE, neighbour_top=FAST_NEIGHBOUR_TOP)
                 found = tile_search.by_shot(self.search_index, found)[:ALIGN_CANDIDATES]
             else:
                 found = tile_search.search(self.search_index, fast_readings, candidates=FAST_CANDIDATES,
-                                           top=ALIGN_CANDIDATES, nprobe=FAST_NPROBE)
+                                           top=ALIGN_CANDIDATES, nprobe=FAST_NPROBE, neighbour_top=FAST_NEIGHBOUR_TOP)
             search_s = time.perf_counter() - t_s0
 
             t_a0 = time.perf_counter()
@@ -412,19 +428,30 @@ class TrainedSearchEngine:
                 unique[vid] = view
         if unique:
             tensor = torch.stack([self.transform(view) for view in unique.values()])
-            tensor = tensor.to(self.device, memory_format=torch.channels_last)
-            with torch.inference_mode():
-                # On CPU, large view batches (e.g. 19 views -> 43 MiB conv1 output)
-                # spill L3 cache and trigger tens of thousands of mmap page faults.
-                # Micro-batching by 8 keeps intermediate activations L3-resident.
-                if self.device.type == "cpu" and len(tensor) > 8:
-                    raw = torch.cat([self.model(tensor[i:i + 8]) for i in range(0, len(tensor), 8)], dim=0)
-                elif self.device.type == "cuda":
-                    with torch.autocast("cuda", dtype=torch.float16):
-                        raw = self.model(tensor)
+            if self.ort_session is not None:
+                arr = np.ascontiguousarray(tensor.numpy(), dtype=np.float32)
+                if len(arr) > 8:
+                    raw_np = np.concatenate([
+                        self.ort_session.run(None, {self.ort_input_name: arr[i:i + 8]})[0]
+                        for i in range(0, len(arr), 8)
+                    ], axis=0)
                 else:
-                    raw = self.model(tensor)
-                embedded = normalize_rows(raw.float().cpu().numpy())
+                    raw_np = self.ort_session.run(None, {self.ort_input_name: arr})[0]
+                embedded = normalize_rows(raw_np)
+            else:
+                tensor = tensor.to(self.device, memory_format=torch.channels_last)
+                with torch.inference_mode():
+                    # On CPU, large view batches (e.g. 19 views -> 43 MiB conv1 output)
+                    # spill L3 cache and trigger tens of thousands of mmap page faults.
+                    # Micro-batching by 8 keeps intermediate activations L3-resident.
+                    if self.device.type == "cpu" and len(tensor) > 8:
+                        raw = torch.cat([self.model(tensor[i:i + 8]) for i in range(0, len(tensor), 8)], dim=0)
+                    elif self.device.type == "cuda":
+                        with torch.autocast("cuda", dtype=torch.float16):
+                            raw = self.model(tensor)
+                    else:
+                        raw = self.model(tensor)
+                    embedded = normalize_rows(raw.float().cpu().numpy())
             if cache is None:
                 cache = {}
             for key, vec in zip(unique, embedded):
@@ -530,24 +557,48 @@ class TrainedSearchEngine:
                cache: dict[int, tuple] | None = None) -> list[tuple]:
         # ranked: (frame, score, alignment or None), best first. A confirmed
         # first frame is the right shot, but at 2 fps its neighbours look
-        # nearly the same and FAISS often puts one of them first: align the
-        # frames within NEIGHBOURS either side and put the one with the most
-        # agreeing points first (exact frame 348 -> 352 and 401 -> 402 of 470,
-        # benchmark_ideas.py). New neighbours get their best score over the readings.
+        # nearly the same: hill-climb from `first` checking +/-1 first (2 frames
+        # instead of all 8), only stepping further along a winning direction up
+        # to NEIGHBOURS.
         if not ranked or not ranked[0][2] or ranked[0][2][0] < align.VERIFIED_POINTS:
             return ranked
         first = ranked[0][0]
         known = {entry[0]: entry for entry in ranked}
-        near = [int(f) for f in tile_search.neighbours(self.search_index, np.array([first]))]
-        todo = [f for f in near if f not in known or known[f][2] is None]
-        new = [f for f in todo if f not in known]
-        scores = {}
-        if new:
-            best = tile_search.rescore(self.search_index, readings, np.array(new)).max(axis=0)
-            scores = dict(zip(new, best.tolist()))
-        for f, alignment in zip(todo, self._locate_batch(query, todo, cache)):
-            known[f] = (f, known[f][1] if f in known else scores[f], alignment)
-        best = max(near, key=lambda f: (known[f][2][0], f == first))
+        near_set = set(int(f) for f in tile_search.neighbours(self.search_index, np.array([first])))
+
+        def ensure(frames: list[int]) -> None:
+            todo = [f for f in frames if f in near_set and (f not in known or known[f][2] is None)]
+            if not todo:
+                return
+            new = [f for f in todo if f not in known]
+            scores = {}
+            if new:
+                best_scores = tile_search.rescore(self.search_index, readings, np.array(new)).max(axis=0)
+                scores = dict(zip(new, best_scores.tolist()))
+            for f, alignment in zip(todo, self._locate_batch(query, todo, cache)):
+                known[f] = (f, known[f][1] if f in known else scores[f], alignment)
+
+        # Hill-climb from `first`: check +/-1 and +/-2 in one 4-frame parallel
+        # wave (skips 1-frame motion-blur dips at ~same wall time on 8 cores),
+        # then step outward to +/-3, +/-4 only if an outer frame won.
+        best = first
+        wave = [first - 2, first - 1, first + 1, first + 2]
+        ensure(wave)
+        checked = {first} | (set(wave) & near_set)
+        for f in wave:
+            if f in known and known[f][2][0] > known[best][2][0]:
+                best = f
+        step = -1 if best == first - 2 else (1 if best == first + 2 else 0)
+        while step != 0:
+            nxt = best + step
+            if nxt not in near_set or nxt in checked:
+                break
+            ensure([nxt])
+            checked.add(nxt)
+            if known[nxt][2][0] > known[best][2][0]:
+                best = nxt
+            else:
+                break
         return [known[best]] + [entry for entry in ranked if entry[0] != best]
 
     def frame_index(self, name: str) -> int | None:

@@ -457,9 +457,10 @@ def neighbours(engine: dict, frames: np.ndarray, reach: int = NEIGHBOURS) -> np.
 
 
 def candidate_frames(engine: dict, queries: np.ndarray | list[np.ndarray],
-                     count: int = CANDIDATES, nprobe: int | None = None) -> tuple[np.ndarray, np.ndarray]:
+                     count: int = CANDIDATES, nprobe: int | None = None,
+                     neighbour_top: int = NEIGHBOUR_TOP) -> tuple[np.ndarray, np.ndarray]:
     """(frame ids, exact scores): the frames of the count FAISS tiles per
-    query image, plus the neighbours of the best NEIGHBOUR_TOP of them. Given
+    query image, plus the neighbours of the best neighbour_top of them. Given
     several readings of a query (query_sets), every candidate is scored for
     every reading and keeps its best score; the neighbours are those of each
     reading's best. The readings share most candidates, so each frame's
@@ -487,19 +488,25 @@ def candidate_frames(engine: dict, queries: np.ndarray | list[np.ndarray],
         return frames, np.empty(0, dtype=np.float32)
 
     each = rescore(engine, readings, frames)  # [readings, frames]
-    best = np.unique(frames[np.argsort(-each, axis=1)[:, :NEIGHBOUR_TOP]])
+    if neighbour_top <= 0:
+        return frames, each.max(axis=0)
+    best = np.unique(frames[np.argsort(-each, axis=1)[:, :neighbour_top]])
     extra = np.setdiff1d(neighbours(engine, best), frames)
+    if len(extra) == 0:
+        return frames, each.max(axis=0)
     return (np.concatenate([frames, extra]),
             np.concatenate([each.max(axis=0), rescore(engine, readings, extra).max(axis=0)]))
 
 
 def search(engine: dict, queries: np.ndarray | list[np.ndarray], candidates: int = CANDIDATES,
-           top: int = 5, nprobe: int | None = None) -> list[tuple[int, float]]:
+           top: int = 5, nprobe: int | None = None,
+           neighbour_top: int = NEIGHBOUR_TOP) -> list[tuple[int, float]]:
     """queries: [q, 128] unit vectors for one search, the whole query image
     first, then its pieces; or a list of those, one per reading (query_sets).
     Returns [(frame id, score)] best first."""
     if not isinstance(queries, list):
         queries = np.ascontiguousarray(queries, dtype=np.float32)
-    frames, score = candidate_frames(engine, queries, candidates, nprobe=nprobe)
+    frames, score = candidate_frames(engine, queries, candidates, nprobe=nprobe,
+                                     neighbour_top=neighbour_top)
     order = np.argsort(-score)[:top]
     return [(int(frames[i]), float(score[i])) for i in order]
