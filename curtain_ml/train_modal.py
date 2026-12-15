@@ -54,6 +54,7 @@ TRAIN_DOLLARS_PER_HOUR = 2.50 + 24 * 0.0473 + 64 * 0.008
 DEFAULTS = {
     "frames": 500, "neighbours": 3, "epochs": 6, "limit": 0, "batch_size": 256,
     "accumulate": 2, "learning_rate": 1e-4, "init": "colour-ft-v1", "tight": False,
+    "backbone": "resnet18", "teacher": "", "distill_weight": 0.0,
     # all_films: also the films in UNINDEXED (840 instead of 468); web_colour:
     # GpuCombinedAugmenter's web regrades; web_pairs: a datasets/<name> from
     # curtain_ml/web_pairs.py (frames/ and queries/ tars: real web screenshots
@@ -201,9 +202,13 @@ def train_all(name: str, options: dict) -> dict:
     config = GpuTrainingConfig(
         data_dir=str(data), output_dir=str(Path("/vol/training_runs") / name),
         epochs=options["epochs"], batch_size=options["batch_size"],
+        backbone=options["backbone"],
         learning_rate=options["learning_rate"], workers=22, limit=options["limit"] or None,
         forward_chunk_size=2048, evaluation_interval=2,
-        init=f"/vol/trained_models_pt/{options['init']}/best.pt", accumulate=options["accumulate"],
+        init=f"/vol/trained_models_pt/{options['init']}/best.pt" if options["init"] else None,
+        teacher=f"/vol/trained_models_pt/{options['teacher']}/best.pt" if options["teacher"] else None,
+        distill_weight=options["distill_weight"],
+        accumulate=options["accumulate"],
         neighbours=options["neighbours"], hard=True, tight=options["tight"],
         web_colour=options["web_colour"], degraded=str(degraded) if degraded else None,
         degrade_chance=1.0, degraded_repeat=4 if degraded else 1,
@@ -258,14 +263,15 @@ def complete_runs(runs: list[dict]) -> list[dict]:
 
 
 def upload_inits(runs: list[dict]) -> None:
-    """Upload curtain_models/<init>/best.pt for each init the volume lacks."""
-    for init in sorted({r["init"] for r in runs}):
+    """Upload curtain_models/<name>/best.pt for each init/teacher the volume lacks."""
+    needed = {r["init"] for r in runs if r["init"]} | {r["teacher"] for r in runs if r["teacher"]}
+    for name in sorted(needed):
         try:
-            volume.listdir(f"trained_models_pt/{init}")
+            volume.listdir(f"trained_models_pt/{name}")
         except (modal.exception.NotFoundError, FileNotFoundError):
             with volume.batch_upload() as batch:
-                batch.put_file(str(ROOT / "curtain_models" / init / "best.pt"), f"/trained_models_pt/{init}/best.pt")
-            print(f"uploaded {init}/best.pt")
+                batch.put_file(str(ROOT / "curtain_models" / name / "best.pt"), f"/trained_models_pt/{name}/best.pt")
+            print(f"uploaded {name}/best.pt")
 
 
 def launch(runs: list[dict]) -> None:
@@ -279,7 +285,11 @@ def main(name: str, frames: int = DEFAULTS["frames"], neighbours: int = DEFAULTS
          epochs: int = DEFAULTS["epochs"], limit: int = DEFAULTS["limit"],
          batch_size: int = DEFAULTS["batch_size"], accumulate: int = DEFAULTS["accumulate"],
          learning_rate: float = DEFAULTS["learning_rate"], init: str = DEFAULTS["init"],
-         tight: bool = DEFAULTS["tight"], gpu: str = TRAIN_GPU, max_dollars: float = DEFAULTS["max_dollars"],
+         backbone: str = DEFAULTS["backbone"], teacher: str = DEFAULTS["teacher"],
+         distill_weight: float = DEFAULTS["distill_weight"],
+         tight: bool = DEFAULTS["tight"], all_films: bool = DEFAULTS["all_films"],
+         web_colour: bool = DEFAULTS["web_colour"],
+         gpu: str = TRAIN_GPU, max_dollars: float = DEFAULTS["max_dollars"],
          profile_steps: int = DEFAULTS["profile_steps"], download: bool = False) -> None:
     if download:
         target = ROOT / "curtain_models" / name
@@ -292,7 +302,9 @@ def main(name: str, frames: int = DEFAULTS["frames"], neighbours: int = DEFAULTS
         return
     launch([{"name": name, "frames": frames, "neighbours": neighbours, "epochs": epochs, "limit": limit,
              "batch_size": batch_size, "accumulate": accumulate, "learning_rate": learning_rate,
-             "init": init, "tight": tight, "gpu": gpu, "max_dollars": max_dollars,
+             "init": init, "backbone": backbone, "teacher": teacher, "distill_weight": distill_weight,
+             "tight": tight, "all_films": all_films, "web_colour": web_colour,
+             "gpu": gpu, "max_dollars": max_dollars,
              "profile_steps": profile_steps}])
 
 

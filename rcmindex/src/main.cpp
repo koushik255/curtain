@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -425,28 +426,62 @@ void add(std::atomic<double>& total, double value) {
     total.fetch_add(value, std::memory_order_relaxed);
 }
 
-// Reader threads read and decode JPEGs (libjpeg-turbo) and WebPs (libwebp) on
-// the CPU straight into pinned memory. GPU JPEG decoding (rocJPEG) is avoided: its VA-API
-// driver loads a second LLVM next to MIGraphX's and aborts the process.
+void read_file_bytes(const fs::path& path, std::vector<std::uint8_t>& bytes) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) throw std::runtime_error("cannot read " + path.string());
+    std::fseek(f, 0, SEEK_END);
+    const long sz = std::ftell(f);
+    if (sz < 0) {
+        std::fclose(f);
+        throw std::runtime_error("cannot stat " + path.string());
+    }
+    std::rewind(f);
+    bytes.resize(std::size_t(sz));
+    const std::size_t got = sz > 0 ? std::fread(bytes.data(), 1, std::size_t(sz), f) : 0;
+    std::fclose(f);
+    if (got != std::size_t(sz)) throw std::runtime_error("short read " + path.string());
+}
+
+// Persistent reader pool: decodes JPEGs (libjpeg-turbo) and WebPs (libwebp) on
+// the CPU straight into pinned memory without per-batch thread/decoder churn.
+// GPU JPEG decoding (rocJPEG) is avoided: its VA-API driver loads a second LLVM
+// next to MIGraphX's and aborts the process.
 void read_stage(const Frames& frames, const Options& o, std::vector<Slot>& slots,
                 Channel<int>& free_slots, Channel<int>& read_slots, Timings& time) {
-    for (std::size_t first = 0; first < frames.paths.size(); first += o.batch) {
-        const int s = *pop(free_slots);
-        const auto start = Clock::now();
-        Slot& slot = slots[s];
-        slot.first = first;
-        slot.count = int(std::min<std::size_t>(o.batch, frames.paths.size() - first));
-        {
-            std::vector<std::jthread> readers;
-            for (int r = 0; r < o.readers; ++r)
-                readers.emplace_back([&, r] {
-                    tjhandle decoder = tjInitDecompress();
-                    for (int i = r; i < slot.count; i += o.readers) {
+    std::mutex mu;
+    std::condition_variable cv_start, cv_done;
+    Slot* current_slot = nullptr;
+    std::size_t current_first = 0;
+    std::atomic<int> next_item{0};
+    std::uint64_t generation = 0;
+    int active_workers = 0;
+    bool stopping = false;
+    std::exception_ptr worker_error;
+
+    std::vector<std::jthread> workers;
+    workers.reserve(o.readers);
+    for (int r = 0; r < o.readers; ++r) {
+        workers.emplace_back([&] {
+            tjhandle decoder = tjInitDecompress();
+            std::uint64_t seen = 0;
+            while (true) {
+                Slot* slot = nullptr;
+                std::size_t first = 0;
+                {
+                    std::unique_lock lock(mu);
+                    cv_start.wait(lock, [&] { return stopping || generation != seen; });
+                    if (stopping) break;
+                    seen = generation;
+                    slot = current_slot;
+                    first = current_first;
+                }
+                try {
+                    while (true) {
+                        const int i = next_item.fetch_add(1, std::memory_order_relaxed);
+                        if (i >= slot->count) break;
                         const auto& path = frames.paths[first + i];
-                        std::ifstream in(path, std::ios::binary);
-                        if (!in) throw std::runtime_error("cannot read " + path.string());
-                        auto& bytes = slot.bytes[i];
-                        bytes.assign(std::istreambuf_iterator<char>(in), {});
+                        auto& bytes = slot->bytes[i];
+                        read_file_bytes(path, bytes);
                         const bool webp = path.extension() == ".webp";
                         int w = 0, h = 0, subsampling = 0, colorspace = 0;
                         if (webp ? !WebPGetInfo(bytes.data(), bytes.size(), &w, &h)
@@ -454,24 +489,67 @@ void read_stage(const Frames& frames, const Options& o, std::vector<Slot>& slots
                                                        &colorspace) != 0)
                             throw std::runtime_error(std::format("{}: unreadable header", path.string()));
                         const std::size_t need = std::size_t(w) * h * 3;
-                        if (slot.host_capacity[i] < need) {
-                            if (slot.host_rgb[i]) gpu(hipHostFree(slot.host_rgb[i]));
-                            gpu(hipHostMalloc(&slot.host_rgb[i], need));
-                            slot.host_capacity[i] = need;
+                        if (slot->host_capacity[i] < need) {
+                            if (slot->host_rgb[i]) gpu(hipHostFree(slot->host_rgb[i]));
+                            gpu(hipHostMalloc(&slot->host_rgb[i], need));
+                            slot->host_capacity[i] = need;
                         }
-                        if (webp ? !WebPDecodeRGBInto(bytes.data(), bytes.size(), slot.host_rgb[i], need, w * 3)
-                                 : tjDecompress2(decoder, bytes.data(), bytes.size(), slot.host_rgb[i], w, w * 3, h,
+                        if (webp ? !WebPDecodeRGBInto(bytes.data(), bytes.size(), slot->host_rgb[i], need, w * 3)
+                                 : tjDecompress2(decoder, bytes.data(), bytes.size(), slot->host_rgb[i], w, w * 3, h,
                                                  TJPF_RGB, 0) != 0)
                             throw std::runtime_error(std::format("{}: cannot decode", path.string()));
-                        slot.views[i].width = std::uint32_t(w);
-                        slot.views[i].height = std::uint32_t(h);
+                        slot->views[i].width = std::uint32_t(w);
+                        slot->views[i].height = std::uint32_t(h);
                     }
-                    tjDestroy(decoder);
-                });
+                } catch (...) {
+                    std::lock_guard lock(mu);
+                    if (!worker_error) worker_error = std::current_exception();
+                }
+                {
+                    std::lock_guard lock(mu);
+                    if (--active_workers == 0) cv_done.notify_one();
+                }
+            }
+            tjDestroy(decoder);
+        });
+    }
+
+    for (std::size_t first = 0; first < frames.paths.size(); first += o.batch) {
+        const int s = *pop(free_slots);
+        const auto start = Clock::now();
+        Slot& slot = slots[s];
+        slot.first = first;
+        slot.count = int(std::min<std::size_t>(o.batch, frames.paths.size() - first));
+        {
+            std::lock_guard lock(mu);
+            current_slot = &slot;
+            current_first = first;
+            next_item.store(0, std::memory_order_relaxed);
+            active_workers = o.readers;
+            ++generation;
+        }
+        cv_start.notify_all();
+        {
+            std::unique_lock lock(mu);
+            cv_done.wait(lock, [&] { return active_workers == 0; });
+            if (worker_error) {
+                stopping = true;
+                cv_start.notify_all();
+                lock.unlock();
+                workers.clear();
+                close(read_slots);
+                std::rethrow_exception(worker_error);
+            }
         }
         add(time.read, seconds_since(start));
         push(read_slots, s);
     }
+    {
+        std::lock_guard lock(mu);
+        stopping = true;
+    }
+    cv_start.notify_all();
+    workers.clear();
     close(read_slots);
 }
 
@@ -558,10 +636,18 @@ void setup(Engine& e, const Options& o) {
         e.max_input = std::max(e.max_input, s.input);
         e.scales.push_back(std::move(s));
     }
+    // Transpose FC weights from [dim, features] (head.bin) to [features, dim]
+    // so pool_project_kernel's lanes read contiguous floats across dim.
     const auto& w = e.head.weights;
-    gpu(hipMalloc(&e.weight, w.size() * sizeof(float)));
-    gpu(hipMemcpy(e.weight, w.data(), w.size() * sizeof(float), hipMemcpyHostToDevice));
-    e.bias = e.weight + std::size_t(e.head.dim) * e.head.features;
+    std::vector<float> packed(w.size());
+    for (int d = 0; d < e.head.dim; ++d)
+        for (int c = 0; c < e.head.features; ++c)
+            packed[std::size_t(c) * e.head.dim + d] = w[std::size_t(d) * e.head.features + c];
+    const std::size_t weight_count = std::size_t(e.head.dim) * e.head.features;
+    std::copy(w.begin() + weight_count, w.end(), packed.begin() + weight_count);
+    gpu(hipMalloc(&e.weight, packed.size() * sizeof(float)));
+    gpu(hipMemcpy(e.weight, packed.data(), packed.size() * sizeof(float), hipMemcpyHostToDevice));
+    e.bias = e.weight + weight_count;
     gpu(hipMalloc(&e.scratch, sizeof(float) * o.batch * 3 * e.max_frame_height * e.max_input));
     e.slots.resize(o.slots);
     for (Slot& slot : e.slots) {

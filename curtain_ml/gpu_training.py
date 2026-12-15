@@ -17,7 +17,7 @@ from torch.utils.data import DataLoader, Dataset
 from torchvision.io import ImageReadMode, decode_image
 
 from curtain_ml.gpu_augmentations import GpuCombinedAugmenter, PaddedFrames, pad_frames
-from curtain_ml.model import CurtainEncoder
+from curtain_ml.model import BACKBONES, CurtainEncoder
 from curtain_ml.training import (
     GridRetrievalDataset,
     RetrievalDataset,
@@ -38,6 +38,7 @@ class GpuTrainingConfig:
     batch_size: int = 256
     image_size: int = 192
     embedding_dim: int = 128
+    backbone: str = "resnet18"  # "resnet18", "repvgg_a0", or "repvgg_a1"
     learning_rate: float = 6e-4
     temperature: float = 0.07
     weight_decay: float = 1e-4
@@ -53,6 +54,8 @@ class GpuTrainingConfig:
     forward_chunk_size: int = 2048
     evaluation_interval: int = 2
     init: str | None = None  # checkpoint to fine-tune from instead of random weights
+    teacher: str | None = None  # frozen teacher checkpoint for embedding distillation
+    distill_weight: float = 0.0  # weight on (1 - cosine(student, teacher)) distillation loss
     freeze_bn: bool = False  # keep BatchNorm running statistics from init
     # Loader batches per optimizer step. The contrastive loss then sees
     # batch_size * accumulate sources (its negatives) while host memory holds
@@ -87,10 +90,14 @@ class GpuTrainingConfig:
     profile_steps: int = 0
 
     def __post_init__(self):
-        if self.global_loss_weight < 0 or self.local_loss_weight < 0:
+        if self.global_loss_weight < 0 or self.local_loss_weight < 0 or self.distill_weight < 0:
             raise ValueError("Loss weights cannot be negative")
-        if self.global_loss_weight + self.local_loss_weight <= 0:
+        if self.global_loss_weight + self.local_loss_weight + self.distill_weight <= 0:
             raise ValueError("At least one loss weight must be positive")
+        if self.backbone not in BACKBONES:
+            raise ValueError(f"Backbone must be one of {BACKBONES}")
+        if self.distill_weight > 0 and not self.teacher:
+            raise ValueError("distill_weight > 0 requires a teacher checkpoint")
         if self.forward_chunk_size < 1:
             raise ValueError("Forward chunk size must be positive")
         if self.evaluation_interval < 1:
@@ -343,11 +350,16 @@ def train(config: GpuTrainingConfig,
     train_loader, evaluation_loaders = _loaders(config, train_paths, eval_paths)
     augmenter = GpuCombinedAugmenter(config.image_size, config.grid_size, config.hard, config.tight,
                                      config.web_colour)
-    model = CurtainEncoder(config.embedding_dim, config.image_size)
+    model = CurtainEncoder(config.embedding_dim, config.image_size, config.backbone)
     if config.init:
         model.load_state_dict(torch.load(config.init, map_location="cpu", weights_only=False)["model"])
     model = model.to(device)
     model.to(memory_format=torch.channels_last)
+    teacher_forward = None
+    if config.teacher and config.distill_weight > 0:
+        teacher_model = CurtainEncoder.from_checkpoint(Path(config.teacher), str(device)).fuse_for_inference()
+        teacher_model.requires_grad_(False)
+        teacher_forward = torch.compile(teacher_model) if config.compile else teacher_model
     try:  # one kernel for every parameter's update instead of several per tensor
         optimizer = torch.optim.AdamW(
             model.parameters(), lr=config.learning_rate, weight_decay=config.weight_decay, fused=True
@@ -441,6 +453,20 @@ def train(config: GpuTrainingConfig,
                 config.global_loss_weight * global_loss
                 + config.local_loss_weight * local_loss
             )
+            distill_loss = loss.new_zeros(())
+            if teacher_forward is not None:
+                # Cross-view clean-anchor distillation: run teacher only on the
+                # clean views (even indices: full, exact) and pull both clean
+                # and degraded student views (global, shifted, web_colour) to them.
+                clean_views = views[0::2].contiguous(memory_format=torch.channels_last)
+                with torch.no_grad():
+                    teacher_clean = torch.cat(
+                        [teacher_forward(clean_views[o : o + config.forward_chunk_size])
+                         for o in range(0, len(clean_views), config.forward_chunk_size)]
+                    )
+                teacher_targets = teacher_clean.repeat_interleave(2, dim=0)
+                distill_loss = (1.0 - (embeddings.float() * teacher_targets.float()).sum(dim=1)).mean()
+                loss = loss + config.distill_weight * distill_loss
         with torch.profiler.record_function("backward"):
             scaler.scale(loss).backward()
             if cached:
@@ -452,7 +478,7 @@ def train(config: GpuTrainingConfig,
         with torch.profiler.record_function("optimizer"):
             scaler.step(optimizer)
             scaler.update()
-        return torch.stack((loss, global_loss, local_loss)).detach().float()
+        return torch.stack((loss, global_loss, local_loss, distill_loss)).detach().float()
 
     profiler = None
     profile_started = 0
@@ -467,7 +493,7 @@ def train(config: GpuTrainingConfig,
         started = time.perf_counter()
         epoch_learning_rate = optimizer.param_groups[0]["lr"]
         torch.cuda.reset_peak_memory_stats()
-        totals = torch.zeros(3, device=device)  # loss, global, local: read only at progress lines
+        totals = torch.zeros(4, device=device)  # loss, global, local, distill: read only at progress lines
         steps = sources = 0
         data_wait = 0.0
         # Each loader batch's GPU work between two events. They fire in stream
@@ -476,13 +502,33 @@ def train(config: GpuTrainingConfig,
         spans: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
         pending = []
         batches = iter(train_loader)
-        while True:
+        copy_stream = torch.cuda.Stream(device=device)
+        main_stream = torch.cuda.current_stream(device=device)
+
+        def prefetch_next():
+            nonlocal data_wait
             waited = time.perf_counter()
             try:
-                images = next(batches)
+                nxt_images, nxt_queries = next(batches)
             except StopIteration:
-                break
+                data_wait += time.perf_counter() - waited
+                return None
             data_wait += time.perf_counter() - waited
+            with torch.cuda.stream(copy_stream):
+                staged_images = PaddedFrames(
+                    nxt_images.pixels.to(device, non_blocking=True), nxt_images.sizes
+                )
+                staged_queries = (
+                    PaddedFrames(nxt_queries.pixels.to(device, non_blocking=True), nxt_queries.sizes)
+                    if nxt_queries is not None
+                    else None
+                )
+            ready = copy_stream.record_event()
+            return staged_images, staged_queries, ready
+
+        prefetched = prefetch_next()
+        while prefetched is not None:
+            images, queries, ready = prefetched
             if profiler is None and config.profile_steps and steps == 3:
                 profiler = torch.profiler.profile(
                     activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA])
@@ -490,11 +536,18 @@ def train(config: GpuTrainingConfig,
                 profile_started = steps
             span = (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
             span[0].record()
+            # Wait for this batch's async H2D transfer, then launch the next
+            # batch's H2D on copy_stream so PCIe transfer overlaps GPU compute.
+            main_stream.wait_event(ready)
+            images.pixels.record_stream(main_stream)
+            if queries is not None:
+                queries.pixels.record_stream(main_stream)
             # Augment each loader batch on the GPU at once (small 192 px views)
             # and step once `accumulate` of them are collected.
-            images, queries = images
             with torch.profiler.record_function("augment"):
                 pending.append(augmenter(images, device, paired=bool(config.neighbours), queries=queries))
+            del images, queries
+            prefetched = prefetch_next()
             if len(pending) < config.accumulate:
                 span[1].record()
                 spans.append(span)
@@ -543,20 +596,23 @@ def train(config: GpuTrainingConfig,
                 return write_profile(profiler, output_dir, config.profile_steps)
             if steps % config.progress_interval == 0:
                 elapsed = time.perf_counter() - started
+                extra = f", t_cos {1.0 - totals[3].item() / steps:.4f}" if teacher_forward is not None else ""
                 print(f"  epoch {epoch}: step {steps}, {sources} sources, "
-                      f"{sources / elapsed:.0f}/s, loss {totals[0].item() / steps:.4f}", flush=True)
+                      f"{sources / elapsed:.0f}/s, loss {totals[0].item() / steps:.4f}{extra}", flush=True)
         torch.cuda.synchronize()
         training_seconds = time.perf_counter() - started
         gpu_busy = sum(begin.elapsed_time(end) for begin, end in spans) / 1000
         scheduler.step()
 
         steps = max(1, steps)
-        total_loss, total_global, total_local = totals.tolist()
+        total_loss, total_global, total_local, total_distill = totals.tolist()
         training_metrics = {
             "epoch": epoch,
             "training_loss": total_loss / steps,
             "global_loss": total_global / steps,
             "local_loss": total_local / steps,
+            **({"distill_loss": total_distill / steps, "teacher_cosine": 1.0 - total_distill / steps}
+               if teacher_forward is not None else {}),
             "learning_rate": epoch_learning_rate,
             "training_seconds": training_seconds,
             # Near 1: the GPU is the limit. Well below: it waits on data
@@ -637,6 +693,9 @@ def parse_args() -> GpuTrainingConfig:
     parser.add_argument("--evaluation-interval", type=int, default=2)
     parser.add_argument("--learning-rate", type=float, default=6e-4)
     parser.add_argument("--init", type=Path, help="checkpoint to fine-tune from")
+    parser.add_argument("--backbone", choices=BACKBONES, default="resnet18", help="encoder backbone")
+    parser.add_argument("--teacher", type=Path, help="frozen teacher checkpoint for distillation")
+    parser.add_argument("--distill-weight", type=float, default=0.0, help="distillation loss weight")
     parser.add_argument("--freeze-bn", action="store_true", help="keep BatchNorm statistics from --init")
     parser.add_argument("--accumulate", type=int, default=1,
                         help="loader batches per step: batch-size * accumulate negatives")
@@ -664,6 +723,9 @@ def parse_args() -> GpuTrainingConfig:
         evaluation_interval=args.evaluation_interval,
         learning_rate=args.learning_rate,
         init=str(args.init) if args.init else None,
+        backbone=args.backbone,
+        teacher=str(args.teacher) if args.teacher else None,
+        distill_weight=args.distill_weight,
         freeze_bn=args.freeze_bn,
         accumulate=args.accumulate,
         neighbours=args.neighbours,

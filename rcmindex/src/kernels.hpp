@@ -23,8 +23,9 @@ void resize_normalize(const FrameView* frames, int count, int max_height, int si
                       float* scratch, __half* out, hipStream_t stream);
 
 // Average-pool `steps` x `steps` windows of `window` cells (stride `stride`) out
-// of fp16 [count, channels, side, side] features, project through fc, L2
-// normalize, and write fp16 [count, steps*steps, dim].
+// of fp16 [count, channels, side, side] features, project through fc (`weight`
+// stored transposed as [channels, dim] for coalesced reads), L2 normalize, and
+// write fp16 [count, steps*steps, dim].
 void pool_project(const __half* features, int count, int channels, int side, int window,
                   int stride, int steps, const float* weight, const float* bias, int dim,
                   __half* out, hipStream_t stream);

@@ -28,8 +28,9 @@ import modal
 from rcmindex.reindex_modal import app, index_batch, volume
 
 ROOT = Path(__file__).resolve().parents[1]
-# Modal rates (modal billing rates, 2026-11): L4 $0.80/h, $0.0473/core/h, $0.008/GiB/h.
-DOLLARS_PER_HOUR = 0.80 + 8 * 0.0473 + 32 * 0.008
+# Modal billing rates (2026-11): GPU + 8 CPU ($0.0473/core/h) + 32 GiB ($0.008/GiB/h).
+GPU_DOLLARS_PER_HOUR = {"L4": 0.80, "L40S": 1.95, "A100-40GB": 2.10, "A100-80GB": 2.50, "H100": 3.95}
+BASE_CPU_MEM_PER_HOUR = 8 * 0.0473 + 32 * 0.008
 DUPLICATES = {"Redline_2009"}  # full-curtain/Redline_2009 is indexed
 FULL_CURTAIN = {"Terminator_2_Judgment_Day_1991"}
 started = time.monotonic()
@@ -46,7 +47,9 @@ def main() -> None:
     parser.add_argument("--budget", type=float, required=True, help="dollars")
     parser.add_argument("--batch", type=int, default=10)
     parser.add_argument("--parallel", type=int, default=4)
+    parser.add_argument("--gpu", default="L40S", help="Modal GPU for rcmindex (L40S, A100-80GB, L4)")
     args = parser.parse_args()
+    DOLLARS_PER_HOUR = GPU_DOLLARS_PER_HOUR.get(args.gpu, 2.50) + BASE_CPU_MEM_PER_HOUR
 
     films = sorted(e.path.split("/")[-1][:-4] for e in volume.listdir("unindexed_movies_640p")
                    if e.path.endswith(".tar"))
@@ -110,7 +113,10 @@ def main() -> None:
 
     # Until the TensorRT engines are on the volume, run one batch alone so they
     # are built (and saved by index_batch) once rather than in every container.
-    cached = any(e.path.endswith(".plan") for e in volume.listdir(f"trained_models_onnx/{args.model}"))
+    try:
+        cached = any(e.path.endswith(".plan") for e in volume.listdir(f"trained_models_onnx/{args.model}/plans/{args.gpu}"))
+    except (modal.exception.NotFoundError, FileNotFoundError):
+        cached = args.gpu == "L4" and any(e.path.endswith(".plan") for e in volume.listdir(f"trained_models_onnx/{args.model}"))
     threads: list[threading.Thread] = []
     with modal.enable_output(), app.run():
         threading.Thread(target=watchdog, daemon=True).start()
@@ -130,7 +136,10 @@ def main() -> None:
                 say("not starting more batches: budget")
                 break
             with lock:
-                running[name] = (time.monotonic(), index_batch.spawn(name, batch, args.model))
+                running[name] = (
+                    time.monotonic(),
+                    index_batch.with_options(gpu=args.gpu).spawn(name, batch, args.model, gpu_tag=args.gpu),
+                )
             say(f"{name}: started ({batch[0].split('/')[1]} ...)")
             thread = threading.Thread(target=run, args=(name, batch))
             thread.start()

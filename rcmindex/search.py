@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import operator
 import os
+import resource
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -114,10 +115,30 @@ def strips(image: Image.Image) -> list[Image.Image] | None:
 def levels(image: Image.Image) -> Image.Image:
     """Each channel stretched so its 1st-99th percentile spans 0-255: auto
     levels, which also takes out a colour cast."""
-    pixels = np.asarray(image, dtype=np.float32)
-    low, high = np.percentile(pixels.reshape(-1, 3), [1, 99], axis=0)
-    out = (pixels - low) / np.maximum(high - low, 1) * 255
-    return Image.fromarray(out.clip(0, 255).astype(np.uint8))
+    # 256-bin histogram + LUT matches np.percentile on uint8 pixels exactly
+    # without converting the whole image to float32 or running quickselect.
+    rgb = image if image.mode == "RGB" else image.convert("RGB")
+    n = rgb.width * rgb.height
+    if n == 0:
+        return rgb
+    hist = rgb.histogram()
+    t_lo, t_hi = 0.01 * (n - 1), 0.99 * (n - 1)
+    lo_f, lo_c = int(t_lo), int(np.ceil(t_lo))
+    hi_f, hi_c = int(t_hi), int(np.ceil(t_hi))
+    w_lo, w_hi = t_lo - lo_f, t_hi - hi_f
+    vals = np.arange(256, dtype=np.float32)
+    lut: list[int] = []
+    for c in range(3):
+        cdf = np.cumsum(hist[c * 256 : (c + 1) * 256])
+        v0 = float(np.searchsorted(cdf, lo_f + 1))
+        v1 = float(np.searchsorted(cdf, lo_c + 1))
+        low = v0 + w_lo * (v1 - v0)
+        u0 = float(np.searchsorted(cdf, hi_f + 1))
+        u1 = float(np.searchsorted(cdf, hi_c + 1))
+        high = u0 + w_hi * (u1 - u0)
+        mapped = np.clip((vals - low) / max(high - low, 1.0) * 255.0, 0.0, 255.0).astype(np.uint8)
+        lut.extend(mapped.tolist())
+    return rgb.point(lut)
 
 
 def grid(image: Image.Image, n: int = 3, size: float = 0.45) -> list[Image.Image]:
@@ -249,9 +270,19 @@ def by_shot(engine: dict, ranked: list[tuple]) -> list[tuple]:
 
 def load(directory: Path = FAISS_DIR, nprobe: int = 64) -> dict:
     catalog = json.loads((directory / "catalog.json").read_text())
+    movies = catalog["movies"]
+    # Each movie maps two .npy files (tiles + whole); raise soft FD limit so
+    # large catalogs (800+ movies) do not fail with EMFILE under default 1024.
+    need_fds = len(movies) * 2 + 512
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft < need_fds and (hard == resource.RLIM_INFINITY or hard > soft):
+        target = need_fds if hard == resource.RLIM_INFINITY else min(hard, need_fds)
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+        except ValueError:
+            pass
     index = faiss.read_index(str(directory / INDEX_NAME), faiss.IO_FLAG_READ_ONLY)
     faiss.extract_index_ivf(index).nprobe = nprobe
-    movies = catalog["movies"]
     names = FrameNames(movies, catalog.pop("names"))
     excluded = json.loads(EXCLUSIONS_FILE.read_text())
     if not isinstance(excluded, dict) or not all(isinstance(k, str) and isinstance(v, str) for k,v in excluded.items()):
@@ -284,14 +315,10 @@ def frame_active(engine: dict, index: int) -> bool:
     return bool(len(active_frames(engine, np.array([index], dtype=np.int64))))
 
 
-def frame_vectors(engine: dict, frames: np.ndarray) -> np.ndarray:
-    """[len(frames), 50, 128] float32: 49 tiles then the whole frame.
-
-    The arrays (~90 GB) don't fit in RAM, so most rows are page faults on the
-    NVMe; READERS threads fault in parallel (4x faster than one at a time)."""
+def _frame_vectors_into(engine: dict, frames: np.ndarray, dtype: np.dtype) -> np.ndarray:
     movie = np.searchsorted(engine["firsts"], frames, side="right") - 1
     rows = frames - engine["firsts"][movie]
-    out = np.empty((len(frames), 50, 128), dtype=np.float32)
+    out = np.empty((len(frames), 50, 128), dtype=dtype)
 
     def read(chunk: np.ndarray) -> None:
         for m in np.unique(movie[chunk]):
@@ -302,22 +329,74 @@ def frame_vectors(engine: dict, frames: np.ndarray) -> np.ndarray:
     return out
 
 
+def frame_vectors(engine: dict, frames: np.ndarray) -> np.ndarray:
+    """[len(frames), 50, 128] float32: 49 tiles then the whole frame.
+
+    The arrays (~90 GB) don't fit in RAM, so most rows are page faults on the
+    NVMe; READERS threads fault in parallel (4x faster than one at a time)."""
+    return _frame_vectors_into(engine, frames, np.float32)
+
+
+_RESCORE_CHUNK = 128  # 128 frames * 50 * 128 * 4 B = 3.2 MiB -> stays L3-resident
+
+
 def scores(vectors: np.ndarray, queries: np.ndarray | list[np.ndarray]) -> np.ndarray:
-    """Exact score of each frame's [50, 128] vectors for queries (the whole
-    image first), or [readings, frames] for a list of readings. One matrix
-    product for all of them (a batched 3-D one per reading is ~4x slower)."""
+    """Exact score of each frame's [50, 128] vectors (fp16 or fp32) for queries
+    (the whole image first), or [readings, frames] for a list of readings.
+    Scores in L3-cache-sized chunks using PyTorch's F16C/MKL path when present."""
     readings = queries if isinstance(queries, list) else [queries]
-    views = np.concatenate(readings)
-    best = (vectors.reshape(-1, 128) @ views.T).reshape(len(vectors), 50, len(views)).max(axis=1)  # [f, q]
+    views = np.ascontiguousarray(np.concatenate(readings), dtype=np.float32)
+    n_frames = len(vectors)
+    n_views = len(views)
+    best = np.empty((n_frames, n_views), dtype=np.float32)
+
+    try:
+        import torch
+    except ImportError:
+        torch = None
+
+    if torch is not None and n_frames > 0:
+        if torch.cuda.is_available() and n_frames >= 256:
+            # GPU FP16 Tensor Core rescoring (~5x faster than CPU for large candidate sets).
+            with torch.inference_mode():
+                vt_gpu = torch.from_numpy(views.T).to(device="cuda", dtype=torch.float16).contiguous()
+                gpu_chunk = 4096
+                for start in range(0, n_frames, gpu_chunk):
+                    end = min(start + gpu_chunk, n_frames)
+                    src = torch.from_numpy(np.ascontiguousarray(vectors[start:end]))
+                    v_gpu = src.to(device="cuda", dtype=torch.float16, non_blocking=True)
+                    best[start:end] = (
+                        (v_gpu.reshape(-1, 128) @ vt_gpu)
+                        .reshape(end - start, 50, n_views)
+                        .amax(dim=1)
+                        .float()
+                        .cpu()
+                        .numpy()
+                    )
+        else:
+            vt = torch.from_numpy(views.T).contiguous()
+            for start in range(0, n_frames, _RESCORE_CHUNK):
+                end = min(start + _RESCORE_CHUNK, n_frames)
+                chunk = torch.from_numpy(np.ascontiguousarray(vectors[start:end])).float()
+                best[start:end] = (chunk.reshape(-1, 128) @ vt).reshape(end - start, 50, n_views).max(dim=1).values.numpy()
+    elif n_frames > 0:
+        vt = np.ascontiguousarray(views.T)
+        for start in range(0, n_frames, _RESCORE_CHUNK):
+            end = min(start + _RESCORE_CHUNK, n_frames)
+            chunk = np.asarray(vectors[start:end], dtype=np.float32)
+            best[start:end] = (chunk.reshape(-1, 128) @ vt).reshape(end - start, 50, n_views).max(axis=1)
+
     bounds = np.cumsum([0, *map(len, readings)])
     out = np.stack([np.maximum(best[:, a] - WHOLE_HANDICAP, best[:, a:b].mean(axis=1))
                     for a, b in zip(bounds, bounds[1:])])
     return out if isinstance(queries, list) else out[0]
 
 
-def rescore(engine: dict, queries: np.ndarray, frames: np.ndarray) -> np.ndarray:
-    """Exact score of each frame id for queries (the whole image first)."""
-    return scores(frame_vectors(engine, frames), queries)
+def rescore(engine: dict, queries: np.ndarray | list[np.ndarray], frames: np.ndarray) -> np.ndarray:
+    """Exact score of each frame id for queries (the whole image first).
+    Reads fp16 vectors directly from mmap (half the RAM and page faults) and
+    widens to fp32 per L3-resident chunk inside scores()."""
+    return scores(_frame_vectors_into(engine, frames, np.float16), queries)
 
 
 def neighbours(engine: dict, frames: np.ndarray, reach: int = NEIGHBOURS) -> np.ndarray:
@@ -343,11 +422,11 @@ def candidate_frames(engine: dict, queries: np.ndarray | list[np.ndarray],
     if len(frames) == 0:
         return frames, np.empty(0, dtype=np.float32)
 
-    each = scores(frame_vectors(engine, frames), readings)  # [readings, frames]
+    each = rescore(engine, readings, frames)  # [readings, frames]
     best = np.unique(frames[np.argsort(-each, axis=1)[:, :NEIGHBOUR_TOP]])
     extra = np.setdiff1d(neighbours(engine, best), frames)
     return (np.concatenate([frames, extra]),
-            np.concatenate([each.max(axis=0), scores(frame_vectors(engine, extra), readings).max(axis=0)]))
+            np.concatenate([each.max(axis=0), rescore(engine, readings, extra).max(axis=0)]))
 
 
 def search(engine: dict, queries: np.ndarray | list[np.ndarray], candidates: int = CANDIDATES,

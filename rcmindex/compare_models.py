@@ -27,14 +27,14 @@ import torch
 from PIL import Image
 
 from curtain_ml.model import CurtainEncoder
-from curtain_ml.training import IMAGENET_MEAN, IMAGENET_STD
+from curtain_ml.training import IMAGENET_MEAN, IMAGENET_STD, reference_transform
 from rcmindex import search
 from rcmindex.benchmark_int8 import queries
 from rcmindex.export_model import GRID, STEPS, trunk_of
 from rcmindex.validation_suite import LOCAL, SOURCES, SUITES, VALIDATION, browser_upload, embed
 
 CACHE = LOCAL / "compare-models"
-BATCH = 16
+BATCH = 64
 
 
 def normalized(frames: torch.Tensor, size: int) -> torch.Tensor:
@@ -49,25 +49,27 @@ def normalized(frames: torch.Tensor, size: int) -> torch.Tensor:
 
 def frame_vectors(model: CurtainEncoder, paths: list[Path], device: torch.device) -> np.ndarray:
     """[frames, 50, 128] fp16: 49 shared-trunk tiles then the whole frame."""
-    trunk = trunk_of(model).to(device).eval()
+    from torchvision.io import ImageReadMode, decode_image
+
+    fused = model.fuse_for_inference() if device.type == "cuda" else model
+    trunk = trunk_of(fused).to(device).eval().to(memory_format=torch.channels_last)
     out = np.empty((len(paths), 50, 128), dtype=np.float16)
     pool = ThreadPoolExecutor(8)
 
     def load(path: Path) -> torch.Tensor:
-        with Image.open(path) as image:
-            return torch.from_numpy(np.asarray(image.convert("RGB")).copy()).permute(2, 0, 1)
+        return decode_image(str(path), mode=ImageReadMode.RGB, apply_exif_orientation=True)
     with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
         for start in range(0, len(paths), BATCH):
-            frames = torch.stack(list(pool.map(load, paths[start:start + BATCH]))).to(device)
-            features = trunk(normalized(frames, GRID * model.image_size))  # [b, 512, 24, 24]
+            frames = torch.stack(list(pool.map(load, paths[start:start + BATCH]))).to(device, non_blocking=True)
+            features = trunk(normalized(frames, GRID * model.image_size).to(memory_format=torch.channels_last))  # [b, 512, 24, 24]
             cells = features.shape[-1] // GRID
             stride = cells // 2
             pooled = torch.stack([
                 features[:, :, y * stride:y * stride + cells, x * stride:x * stride + cells].mean((2, 3))
                 for y in range(STEPS) for x in range(STEPS)
             ], dim=1)  # [b, 49, 512]
-            tiles = torch.nn.functional.normalize(model.backbone.fc(pooled.float()), dim=-1)
-            whole = model(normalized(frames, model.image_size))
+            tiles = torch.nn.functional.normalize(fused.head()(pooled.float()), dim=-1)
+            whole = fused(normalized(frames, model.image_size).to(memory_format=torch.channels_last))
             out[start:start + len(frames), :49] = tiles.cpu().numpy()
             out[start:start + len(frames), 49] = whole.float().cpu().numpy()
     return out
@@ -105,18 +107,19 @@ def main() -> None:
                 print(f"  {checkpoint.parent.name}: {movie} embedded in {time.perf_counter() - started:.0f}s", flush=True)
             vectors[movie] = torch.from_numpy(np.load(cache)).to(device)
         rows = []
-        model = model.cpu()
+        transform = reference_transform(model.image_size)
         for (kind, image, target), stream in zip(items, streams):
             movie, name = target.split("/")[1:]
             image = browser_upload(image)
-            q = embed(model, [image, *search.pieces(image)])
-            q = torch.from_numpy(q / np.linalg.norm(q, axis=1, keepdims=True)).to(device).half()
+            views = torch.stack([transform(i) for i in [image, *search.pieces(image)]])
+            views = views.to(device, memory_format=torch.channels_last)
+            with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
+                q = model(views).half()
             best = (vectors[movie] @ q.T).amax(dim=1).float()  # [frames, q]
             score = torch.maximum(best[:, 0] - search.WHOLE_HANDICAP, best.mean(dim=1))
             index = [p.name for p in paths[movie]].index(name)
             rank = int((score > score[index]).sum()) + 1
             rows.append((kind, rank, float(score[index]), stream))
-        model = model.to(device)
         report[checkpoint] = rows
 
     kinds = list(dict.fromkeys(kind for kind, _, _ in items))

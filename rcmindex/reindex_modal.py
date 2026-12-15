@@ -51,16 +51,31 @@ image = (
 
 @app.function(image=image, gpu="L4", cpu=8, memory=32768, timeout=2 * 60 * 60,
               volumes={"/vol": volume}, retries=1)
-def index_batch(name: str, movies: list[str], model: str) -> int:
+def index_batch(name: str, movies: list[str], model: str, batch_size: int = 32, gpu_tag: str = "L4") -> int:
     """Index movies ("<collection>/<movie>") into /vol/index_outputs/<model>/<name>; returns frames indexed."""
+    import queue
     import shutil
 
     volume.reload()
     work = Path("/tmp/work")
     shutil.rmtree(work, ignore_errors=True)
-    for movie in movies:
+    # rcmindex caches its TensorRT engine beside the model, so a local copy.
+    # Copy base model files (excluding plans for other GPU types), then pull
+    # any cached .plan engines for this specific GPU tag.
+    model_src = Path(f"/vol/trained_models_onnx/{model}")
+    (work / "model").mkdir(parents=True, exist_ok=True)
+    for item in model_src.iterdir():
+        if item.is_file() and (not item.name.endswith(".plan") or gpu_tag == "L4"):
+            shutil.copy(item, work / "model" / item.name)
+    plan_cache = model_src / "plans" / gpu_tag
+    if plan_cache.is_dir():
+        for plan in plan_cache.glob("*.plan"):
+            shutil.copy(plan, work / "model" / plan.name)
+    out = work / "out"
+
+    def extract_one(movie: str) -> Path:
         target = work / "frames" / movie
-        target.mkdir(parents=True)
+        target.mkdir(parents=True, exist_ok=True)
         tar_path = Path(f"/vol/indexed_movies_640p/{movie}.tar")
         if not tar_path.exists():  # a validation film compare_models_modal.py uploaded
             tar_path = Path(f"/vol/indexed_movies_fullres/{movie}.tar")
@@ -68,19 +83,70 @@ def index_batch(name: str, movies: list[str], model: str) -> int:
             tar_path = Path(f"/vol/unindexed_movies_640p/{movie.split('/')[1]}.tar")
         with tarfile.open(tar_path) as tar:
             tar.extractall(target, filter="data")
-    # rcmindex caches its TensorRT engine beside the model, so a local copy.
-    shutil.copytree(f"/vol/trained_models_onnx/{model}", work / "model")
-    dirs = "".join(f"{work / 'frames' / movie}\n" for movie in movies)
-    out = work / "out"
-    subprocess.run(["/rcmindex/build/rcmindex", "--model", str(work / "model"), "--movies-from", "-",
-                    "--global", "--output", str(out)], input=dirs, text=True, check=True,
-                   stdout=subprocess.DEVNULL)
+        return target
+
+    # Overlap tar extraction on CPU with GPU indexing by streaming each movie's
+    # directory into rcmindex --movies-from - as soon as it finishes extracting,
+    # and deleting extracted frames as soon as rcmindex prints DONE.
+    ready: queue.Queue[Path | None] = queue.Queue(maxsize=4)
+    extract_err: list[BaseException] = []
+
+    def producer() -> None:
+        try:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                for target in pool.map(extract_one, movies):
+                    ready.put(target)
+        except BaseException as exc:
+            extract_err.append(exc)
+        finally:
+            ready.put(None)
+
+    prod_thread = threading.Thread(target=producer, daemon=True)
+    prod_thread.start()
+
+    proc = subprocess.Popen(
+        ["/rcmindex/build/rcmindex", "--model", str(work / "model"), "--movies-from", "-",
+         "--global", "--batch", str(batch_size), "--output", str(out)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1,
+    )
+
+    def feeder() -> None:
+        assert proc.stdin is not None
+        try:
+            while (target := ready.get()) is not None:
+                proc.stdin.write(f"{target}\n")
+                proc.stdin.flush()
+        finally:
+            proc.stdin.close()
+
+    feed_thread = threading.Thread(target=feeder, daemon=True)
+    feed_thread.start()
+
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        if line.startswith("DONE "):
+            done_dir = line.split()[1]
+            shutil.rmtree(done_dir, ignore_errors=True)
+    feed_thread.join()
+    prod_thread.join()
+    rc = proc.wait()
+    if extract_err:
+        raise extract_err[0]
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, proc.args)
+
     shutil.copytree(out, f"/vol/index_outputs/{model}/{name}", dirs_exist_ok=True)
-    # Keep the TensorRT engines rcmindex built (trunk_b*_s*.plan, minutes each) so
-    # the next container loads them; same image and GPU type, so they stay valid.
+    # Keep the TensorRT engines rcmindex built (trunk_b*_s*.plan, minutes each)
+    # under plans/<gpu_tag>/ so different GPU types (L4, L40S, A100) never clash.
+    plan_cache.mkdir(parents=True, exist_ok=True)
     for plan in (work / "model").glob("*.plan"):
-        if not Path(f"/vol/trained_models_onnx/{model}/{plan.name}").exists():
-            shutil.copy(plan, f"/vol/trained_models_onnx/{model}/{plan.name}")
+        dest = plan_cache / plan.name
+        if not dest.exists():
+            shutil.copy(plan, dest)
+        if gpu_tag == "L4":  # keep legacy path populated for existing L4 callers
+            legacy = model_src / plan.name
+            if not legacy.exists():
+                shutil.copy(plan, legacy)
     volume.commit()
     return sum(json.loads(p.read_text())["frames"] for p in out.glob("*/*.json")
                if not p.name.endswith(".records.json"))
@@ -101,6 +167,9 @@ def main() -> None:
     parser.add_argument("--model", type=Path, required=True, help="exported model dir (trunk.onnx, head.*)")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--batch", type=int, default=20)
+    parser.add_argument("--gpu", default="L40S", help="Modal GPU for rcmindex (e.g. L40S, A100-80GB, L4)")
+    parser.add_argument("--batch-size", type=int, default=32, help="rcmindex GPU frame batch size")
+    parser.add_argument("--parallel", type=int, default=4, help="max Modal GPU containers at once")
     parser.add_argument("--limit", type=int, help="only this many batches (a test run)")
     args = parser.parse_args()
     catalog = [m["movie"] for m in json.loads((FAISS_DIR / "catalog.json").read_text())["movies"]]
@@ -116,6 +185,7 @@ def main() -> None:
             return []
     uploaded = {e.path.removeprefix("indexed_movies_640p/") for e in listing("indexed_movies_640p") if e.path.endswith(".tar")}
     uploaded |= {e.path.removeprefix("indexed_movies_fullres/") for e in listing("indexed_movies_fullres") if e.path.endswith(".tar")}
+    unindexed_tars = {e.path.removeprefix("unindexed_movies_640p/") for e in listing("unindexed_movies_640p") if e.path.endswith(".tar")}
     model = args.model.name
     if not listing(f"trained_models_onnx/{model}"):
         with volume.batch_upload(force=True) as batch:
@@ -123,7 +193,7 @@ def main() -> None:
         say(f"uploaded model {model}")
 
     def upload(movie: str) -> int:
-        if f"{movie}.tar" in uploaded:
+        if f"{movie}.tar" in uploaded or f"{movie.split('/')[1]}.tar" in unindexed_tars:
             return 0
         buffer = io.BytesIO()
         with tarfile.open(fileobj=buffer, mode="w") as tar:  # WebP/JPEG: no point compressing
@@ -136,34 +206,49 @@ def main() -> None:
             batch.put_file(buffer, f"/indexed_movies_640p/{movie}.tar")
         return size
 
+    sem = threading.Semaphore(args.parallel)
+
     def download(name: str, call: modal.FunctionCall) -> None:
-        frames = call.get()
-        local = args.out / name
-        for entry in volume.listdir(f"index_outputs/{model}/{name}", recursive=True):
-            if entry.type != modal.volume.FileEntryType.FILE:
-                continue
-            path = local / entry.path.removeprefix(f"index_outputs/{model}/{name}/")
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with open(path.with_suffix(path.suffix + ".part"), "wb") as f:
-                for chunk in volume.read_file(entry.path):
-                    f.write(chunk)
-            path.with_suffix(path.suffix + ".part").rename(path)
-        say(f"{name}: downloaded, {frames:,} frames")
+        try:
+            frames = call.get()
+            local = args.out / name
+            for entry in volume.listdir(f"index_outputs/{model}/{name}", recursive=True):
+                if entry.type != modal.volume.FileEntryType.FILE:
+                    continue
+                path = local / entry.path.removeprefix(f"index_outputs/{model}/{name}/")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with open(path.with_suffix(path.suffix + ".part"), "wb") as f:
+                    for chunk in volume.read_file(entry.path):
+                        f.write(chunk)
+                path.with_suffix(path.suffix + ".part").rename(path)
+            say(f"{name}: downloaded, {frames:,} frames")
+        finally:
+            sem.release()
 
     downloads: list[threading.Thread] = []
     pool = ThreadPoolExecutor(UPLOADS)
+    has_plan = any(e.path.endswith(".plan") for e in listing(f"trained_models_onnx/{model}/plans/{args.gpu}"))
     with modal.enable_output(), app.run(detach=True):
-        for batch in batches:
+        for idx, batch in enumerate(batches):
+            sem.acquire()
             name = f"modal-{catalog.index(batch[0]):03d}"
             t = time.monotonic()
             sizes = list(pool.map(upload, batch))
             mb = sum(sizes) / 1e6
-            say(f"{name}: uploaded {len(batch)} movies, {mb:,.0f} MB in {time.monotonic() - t:.0f}s"
-                f" ({mb / max(time.monotonic() - t, 1):.1f} MB/s)")
-            call = index_batch.spawn(name, batch, model)
+            if mb > 0:
+                say(f"{name}: uploaded {len(batch)} movies, {mb:,.0f} MB in {time.monotonic() - t:.0f}s"
+                    f" ({mb / max(time.monotonic() - t, 1):.1f} MB/s)")
+            call = index_batch.with_options(gpu=args.gpu).spawn(
+                name, batch, model, batch_size=args.batch_size, gpu_tag=args.gpu
+            )
             thread = threading.Thread(target=download, args=(name, call))
             thread.start()
             downloads.append(thread)
+            # If no cached TensorRT .plan exists for this GPU yet, wait for the
+            # first batch to build and cache it before fanning out in parallel.
+            if idx == 0 and not has_plan:
+                thread.join()
+                has_plan = True
         for thread in downloads:
             thread.join()
     say("all movies indexed")

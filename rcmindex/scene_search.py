@@ -34,12 +34,23 @@ class SceneSearch:
         """model: "pretrained" or a scene_modal checkpoint (scene.pt)."""
         import timm
 
-        self.vectors = np.load(Path(index_dir) / "vectors.npy").astype(np.float32)
-        backbone = BACKBONES[self.vectors.shape[1]]
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        raw_vectors = np.load(Path(index_dir) / "vectors.npy")
+        dim = raw_vectors.shape[1]
+        if self.device.type == "cuda":
+            self._vectors_gpu = torch.from_numpy(np.ascontiguousarray(raw_vectors, dtype=np.float16)).to(self.device)
+            self._vectors_cpu = None
+        else:
+            # Keep fp16 in host RAM (half the memory) and widen per L3-sized chunk on search.
+            self._vectors_gpu = None
+            self._vectors_cpu = np.ascontiguousarray(raw_vectors, dtype=np.float16)
+        backbone = BACKBONES[dim]
         self.model = timm.create_model(backbone, pretrained=model == "pretrained", num_classes=0, img_size=SIZE)
         if model != "pretrained":
             self.model.load_state_dict(torch.load(model, map_location="cpu", weights_only=False)["model"])
-        self.model.eval()
+        self.model = self.model.to(self.device).eval()
+        if self.device.type == "cuda":
+            self.model = self.model.to(memory_format=torch.channels_last)
         frames = json.loads((Path(index_dir) / "frames.json").read_text())
         self.films = sorted({film for film, _ in frames})
         film_of = np.searchsorted(np.array(self.films), np.array([film for film, _ in frames]))
@@ -52,12 +63,30 @@ class SceneSearch:
     def embed(self, image: Image.Image) -> np.ndarray:
         small = image.convert("RGB").resize((SIZE, SIZE), Image.Resampling.BILINEAR, reducing_gap=2.0)
         x = (np.asarray(small, dtype=np.float32) / 255 - MEAN) / STD
-        v = self.model(torch.from_numpy(x).permute(2, 0, 1)[None]).numpy()[0]
+        tensor = torch.from_numpy(x).permute(2, 0, 1)[None].to(self.device)
+        if self.device.type == "cuda":
+            tensor = tensor.to(memory_format=torch.channels_last)
+            with torch.autocast("cuda", dtype=torch.float16):
+                v = self.model(tensor).float().cpu().numpy()[0]
+        else:
+            v = self.model(tensor).numpy()[0]
         return v / np.linalg.norm(v)
 
     def search(self, image: Image.Image, top: int = 20) -> list[tuple[str, float, str]]:
         """[(film, score, its best frame's file)] best first."""
-        sims = self.vectors @ self.embed(image)
+        q = self.embed(image)
+        if self._vectors_gpu is not None:
+            with torch.inference_mode():
+                q_t = torch.from_numpy(q).to(device=self.device, dtype=torch.float16)
+                sims = (self._vectors_gpu @ q_t).float().cpu().numpy()
+        else:
+            n = len(self._vectors_cpu)
+            sims = np.empty(n, dtype=np.float32)
+            q_t = torch.from_numpy(q)
+            chunk = 8192
+            for start in range(0, n, chunk):
+                end = min(start + chunk, n)
+                sims[start:end] = (torch.from_numpy(self._vectors_cpu[start:end]).float() @ q_t).numpy()
         best = np.maximum.reduceat(sims, self.spans[:-1])
         out = []
         for f in np.argsort(-best)[:top]:

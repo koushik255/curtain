@@ -63,7 +63,7 @@
     <main class="page">
       <header class="site-head">
         <h1><a href="/">Curtain Lab</a></h1>
-        <p class="lede">Upload a screenshot or a crop of one. Our ResNet-18 compares it with 49 overlapping tiles of every indexed frame, then feature matching finds exactly where it sits in the best candidates.</p>
+        <p class="lede">Upload a screenshot or a crop of one. Our RepVGG-A0 model compares it with 49 overlapping tiles of every indexed frame, then feature matching finds exactly where it sits in the best candidates.</p>
         <nav class="nav">
         <details class="movies-menu" id="movies-menu">
           <summary id="movies-label">Movies</summary>
@@ -390,7 +390,7 @@
           trackerDetail.textContent = `Server processing began · ${event.elapsed_ms.toFixed(1)} ms`;
         } else if (event.type === "stage" && event.stage === "embedded") {
           trackerStage.textContent = "Query embedding created";
-          trackerDetail.textContent = `ResNet-18 embedding · ${event.embedding_ms.toFixed(1)} ms`;
+          trackerDetail.textContent = `${event.model || "RepVGG-A0"} embedding · ${event.embedding_ms.toFixed(1)} ms`;
         } else if (event.type === "progress") {
           trackerStage.textContent = "Searched the tile index";
           trackerProgress.max = event.total;

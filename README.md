@@ -4,127 +4,30 @@
 
 **[Try it at curtain.koushikkoushik.com →](https://curtain.koushikkoushik.com)**
 
-![A crop covering 16% of a frame from The Matrix, matched to the exact frame among 7 million](docs/images/hero.jpg)
+![A crop covering 16% of a frame from The Matrix, matched to the exact frame](docs/images/hero.jpg)
 
-474 movies · 7.0M frames · 351M embeddings · about 0.3 s per search
+837 movies · 12.1M frames · 607.5M embeddings
 
-## Examples
+## Model architecture
 
-![Four real searches: a photo of a screen, a crop with subtitles, a heavily compressed JPEG and a crop from a black-and-white film, each matched to its exact frame](docs/images/examples.jpg)
+Curtain uses a custom **RepVGG-A0** backbone (`curtain_ml/model.py`) with a **128-D L2-normalized** projection head (5.77M deployed parameters; 25 MB checkpoint / 11 MB exported ONNX trunk).
 
-Real searches against the live index. Each card is the query, and the green
-box is where alignment placed it in the frame Curtain found. The examples are
-hand-picked; the [benchmark](#how-well-it-works) below gives the actual rates.
+- **Structural reparameterization:** During training, each block runs parallel `3×3` conv, `1×1` conv, and identity skip branches with BatchNorm (stage widths `48 → 48 → 96 → 192 → 512`, total stride 32). Before serving or ONNX export (`fuse_for_inference()`), all branches and BatchNorms fold algebraically into a straight chain of plain `3×3 Conv + ReLU` layers with no skip connections.
+- **Shared-trunk tile indexing (`rcmindex/`):** A tight crop looks very different from its full frame, so every movie frame is indexed as **49 overlapping tiles** (a 4×4 grid stepped by half a tile) plus **1 whole-frame vector** (50 × 128-D FP16 vectors per frame). Running the trunk once on a `768×768` frame yields a `512×24×24` feature map, and custom CUDA/HIP kernels (`rcmindex/src/kernels.hip`) pool and project all 50 embeddings in one pass (~3,780 fps on an NVIDIA L40S).
+- **Search & verification (`apps/server.py`, `rcmindex/search.py`):** Uploaded queries are embedded alongside overlapping crops/readings (~93 ms on CPU), looked up in an on-disk FAISS `IVF16384-PQ32` index over all 607.5M vectors, re-scored exactly against memory-mapped FP16 tile vectors, and verified with SIFT geometry alignment (with a DINOv2 ViT-B/14 scene index for non-exact stills/other angles).
 
-## How it works
+## How we trained it
 
-![Indexing: every frame through a ResNet-18 trunk with custom HIP kernels into 50 vectors and a FAISS index. Search: embed the screenshot and four corners, find candidates, re-score exactly, align with SIFT](docs/images/how-it-works.png)
+The active model (`repvgg-a0-v1`) was trained from scratch in BF16 on an A100-80GB (`curtain_ml/gpu_training.py`) across **787,768 frames from 838 films** (6 movies held out for validation):
 
-**The model.** A ResNet-18 trained from scratch with contrastive learning: two
-altered views of the same frame (crop, lighting, resolution, blur, JPEG
-quality) form a positive pair, and every other frame in the batch is a
-negative. Each image becomes 128 numbers, normalized so that similarity is a
-dot product. The current model, `combined-rocm-50k-v1`, trained on full frames
-and tiles together on an AMD MI325X ([docs/rocm-training.md](docs/rocm-training.md)).
-
-**Tiles.** A tight crop doesn't look like its whole frame, so every frame is
-indexed as 49 overlapping tiles (a 4×4 grid stepped by half a tile) plus the
-whole frame. [rcmindex](rcmindex/README.md) computes all 49 from one pass of
-the network per frame with custom HIP kernels, at about 3,000 frames/s: the
-7.0M frames took 40 minutes of GPU time.
-
-**Search.** The screenshot and four overlapping corner pieces are embedded and
-looked up in a FAISS index over all 351M vectors (IVF with an HNSW coarse
-quantizer, product-quantized to 32 bytes each). The candidate frames are
-re-scored exactly from the full-precision vectors, read from NVMe in
-parallel, and SIFT alignment checks the best 10 and finds where the screenshot
-sits in the frame.
-
-## How well it works
-
-110 test queries from six validation movies that no model trained on, searched
-against all 474 movies, with the site's full pipeline (tiles, pieces and
-alignment):
-
-| Query type | Exact frame | Same moment (±1 s) | Right movie |
-|---|---|---|---|
-| Full frame | 10/10 | 10/10 | 10/10 |
-| Wide crop (70–90%) | 9/10 | 10/10 | 10/10 |
-| Medium crop (40–65%) | 9/10 | 9/10 | 10/10 |
-| Tight crop (20–35%) | 4/10 | 9/10 | 10/10 |
-| Narrow sliver | 1/10 | 1/10 | 3/10 |
-| Low resolution (160–240 px) | 9/10 | 10/10 | 10/10 |
-| JPEG quality 10–20 | 7/10 | 8/10 | 8/10 |
-| Colour shift and tint | 1/10 | 2/10 | 3/10 |
-| Letterboxed | 7/10 | 7/10 | 7/10 |
-| Crop with subtitles | 8/10 | 9/10 | 10/10 |
-| Photo of a screen | 8/10 | 9/10 | 10/10 |
-| **All** | **73/110** | **84/110** | **91/110** |
-
-The suite is deliberately hard, and "exact frame" is strict: frames are half a
-second apart, so landing on a neighbouring frame counts as a miss.
-
-**Known weak spots.** Strong colour shifts and tints, narrow vertical slivers,
-and greyscale screenshots of colour films (1/110 exact). The training
-augmentation only varied saturation by ±15%, so the model treats "grey" as a
-strong signal and sends greyscale queries to black-and-white films. Training
-with greyscale and stronger colour changes is the next step.
+- **Joint global + local InfoNCE (τ = 0.07):** Every training step combines whole-frame contrastive loss (`0.5`) and overlapping 4×4 tile contrastive loss (`0.5`), using 3-neighbour temporal hard negatives alongside in-batch negatives (`batch_size=256`, `accumulate=2`).
+- **Degradation augmentations:** Positive pairs apply GPU-native random tight crops, blur, letterboxing, subtitles/overlays, compression artifacts, and strong release/web colour regrades (`web_colour=True`).
+- **Clean-anchor distillation:** Alongside InfoNCE, the student is distilled (weight `4.0`) from a frozen ResNet-18 teacher (`tight-v1`). The teacher only sees the clean anchor view, pulling both clean and heavily degraded/regraded student views toward the same clean embedding space.
 
 ## Repository
 
 ```text
-curtain_ml/          Encoder, training and retrieval logic
-rcmindex/            C++/HIP tile indexer for AMD GPUs, FAISS search, alignment
-apps/                Search site
-curtain_lab/         Film-similarity experiments (Kurosawa)
-deploy/              systemd unit for the site
-docs/                Training notes and README images
-```
-
-### Train and index
-
-Training and indexing need a ROCm or CUDA GPU. The current model comes from
-the ROCm trainer ([docs/rocm-training.md](docs/rocm-training.md)), and
-`rcmindex` computes the tile embeddings ([rcmindex/README.md](rcmindex/README.md)):
-
-```sh
-rcmindex/build/rcmindex --model DIR --movies-from - --output DIR   # tile embeddings, movie dirs on stdin
-.venv/bin/python -m rcmindex.build_faiss                           # one FAISS index, one copy per film
-```
-
-All frames are kept on this machine only. Apart from the six validation
-movies, indexed movies are stored as 640 px WebP copies, about 30% of the
-size of the originals. On the benchmark, alignment against them matched the
-originals (75 vs 76 exact).
-
-The original whole-frame trainer is described in [docs/training.md](docs/training.md).
-
-### Search site
-
-The server loads its checkpoint, FAISS index, tile arrays and frames from
-`.local/`:
-
-```sh
-uv run python -m apps.server --host 127.0.0.1 --port 8781
-```
-
-Cloudflare Tunnel exposes it at `https://curtain.koushikkoushik.com`; the
-origin stays bound to `127.0.0.1:8781`.
-
-### Local data
-
-Large inputs live in the ignored `.local/` directory:
-
-```text
-.local/
-  screenshots/             Source frames
-  frames-small/            640 px WebP copies (the only copy of most movies' frames)
-  selected_screenshots*/   Training selections
-  trained_models/          Checkpoints and experiment reports
-  trained_indexes/         Older whole-frame embeddings
-  rcmindex-model/          Exported trunk and head for rcmindex
-  rcmindex-runs/           rcmindex tile arrays and timing reports
-  faiss/                   FAISS tile index and catalog
-  benchmarks/              Validation suite and results
-  archive/                 Retired Rust, video, scripts, tests and probes
+curtain_ml/   RepVGG/ResNet encoder, GPU augmentations, contrastive + distillation training
+rcmindex/     C++/CUDA/HIP shared-trunk tile indexer, FAISS builder, search & SIFT alignment
+apps/         Flask web server and search UI
 ```

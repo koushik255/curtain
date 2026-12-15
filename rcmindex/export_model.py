@@ -31,9 +31,8 @@ STEPS = 2 * GRID - 1  # half-stride window positions per side
 
 
 def trunk_of(model: CurtainEncoder) -> nn.Sequential:
-    # Everything before global average pooling.
-    b = model.backbone
-    return nn.Sequential(b.conv1, b.bn1, b.relu, b.maxpool, b.layer1, b.layer2, b.layer3, b.layer4)
+    # Everything before global average pooling (works for ResNet-18 and RepVGG).
+    return model.trunk()
 
 
 def normalized(images: torch.Tensor, size: int) -> torch.Tensor:
@@ -65,7 +64,7 @@ def shared_trunk(model: CurtainEncoder, frame: torch.Tensor) -> tuple[torch.Tens
         features[:, y * stride:y * stride + cells, x * stride:x * stride + cells].mean((1, 2))
         for y in range(STEPS) for x in range(STEPS)
     ])
-    tiles = functional.normalize(model.backbone.fc(pooled), dim=1)
+    tiles = functional.normalize(model.head()(pooled), dim=1)
     whole = model(normalized(frame[None], model.image_size))[0]
     return tiles, whole
 
@@ -98,19 +97,23 @@ def main() -> None:
         return
 
     args.output.mkdir(parents=True, exist_ok=True)
+    # Fold BatchNorms and reparameterize RepVGG multi-branch blocks into plain
+    # single-branch 3x3 convs before exporting trunk.onnx.
+    model.fuse_for_inference()
     trunk = trunk_of(model).half()
     example = torch.zeros(1, 3, GRID * model.image_size, GRID * model.image_size, dtype=torch.float16)
     torch.onnx.export(
         trunk, (example,), args.output / "trunk.onnx", input_names=["images"], output_names=["features"],
         dynamic_axes={"images": {0: "batch", 2: "height", 3: "width"}}, opset_version=17, dynamo=False,
     )
-    fc = model.backbone.fc
+    fc = model.head()
     with open(args.output / "head.bin", "wb") as head:
         head.write(fc.weight.detach().float().numpy().tobytes())
         head.write(fc.bias.detach().float().numpy().tobytes())
     digest = hashlib.sha256(args.checkpoint.read_bytes()).hexdigest()
     (args.output / "head.json").write_text(json.dumps({
         "checkpoint": str(args.checkpoint), "checkpoint_sha256": digest,
+        "backbone": model.backbone_name,
         "embedding_dim": fc.out_features, "features": fc.in_features,
         "image_size": model.image_size, "grid": GRID,
     }, indent=2) + "\n")

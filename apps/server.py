@@ -8,6 +8,7 @@ import json
 import math
 import operator
 import os
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache, partial
@@ -71,7 +72,13 @@ WEAK_POINTS = 30  # with_scenes: a confirmed match under this may be a shared se
 # queries, no tight crops) the right shot came first in 191 vs the exact frame
 # in 162, and was among the top 5 shots in all 200.
 SHOT_FRAMES = 400
+BACKBONE_LABELS = {
+    "resnet18": "ResNet-18",
+    "repvgg_a0": "RepVGG-A0",
+    "repvgg_a1": "RepVGG-A1",
+}
 align_pool = ThreadPoolExecutor(os.cpu_count() or 8)
+search_lock = threading.Lock()
 BENCHMARK_SUITE = LOCAL_ROOT / "benchmarks/validation-v1"
 BENCHMARK_RESULTS = LOCAL_ROOT / "benchmarks/results"
 
@@ -114,7 +121,8 @@ class TrainedSearchEngine:
         # Load the model, the FAISS tile index and per-frame records.
         device = "cuda" if torch.cuda.is_available() else "cpu"
         self.device = torch.device(device)
-        self.model = CurtainEncoder.from_checkpoint(checkpoint, self.device)
+        self.model = CurtainEncoder.from_checkpoint(checkpoint, self.device).fuse_for_inference()
+        self.backbone_label = BACKBONE_LABELS.get(self.model.backbone_name, self.model.backbone_name)
         self.transform = reference_transform(self.model.image_size)
         checkpoint_hash = hashlib.sha256(checkpoint.read_bytes()).hexdigest()
         split = load_split(checkpoint, checkpoint_hash, PROJECT_ROOT)
@@ -241,6 +249,7 @@ class TrainedSearchEngine:
             "stage": "embedded",
             "elapsed_ms": (embedded - started) * 1000,
             "embedding_ms": (embedded - decoded) * 1000,
+            "model": self.backbone_label,
         }
 
         ranked, searched = self.rank(image, readings, shots)
@@ -280,9 +289,20 @@ class TrainedSearchEngine:
         sets = tile_search.query_sets(image)
         views = [view for reading in sets for view in reading]
         unique = {id(view): view for view in views}  # the upload itself is in several readings
-        tensor = torch.stack([self.transform(view) for view in unique.values()]).to(self.device)
+        tensor = torch.stack([self.transform(view) for view in unique.values()])
+        tensor = tensor.to(self.device, memory_format=torch.channels_last)
         with torch.inference_mode():
-            queries = normalize_rows(self.model(tensor).float().cpu().numpy())
+            # On CPU, large view batches (e.g. 19 views -> 43 MiB conv1 output)
+            # spill L3 cache and trigger tens of thousands of mmap page faults.
+            # Micro-batching by 8 keeps intermediate activations L3-resident.
+            if self.device.type == "cpu" and len(tensor) > 8:
+                raw = torch.cat([self.model(tensor[i:i + 8]) for i in range(0, len(tensor), 8)], dim=0)
+            elif self.device.type == "cuda":
+                with torch.autocast("cuda", dtype=torch.float16):
+                    raw = self.model(tensor)
+            else:
+                raw = self.model(tensor)
+            queries = normalize_rows(raw.float().cpu().numpy())
         row = {key: i for i, key in enumerate(unique)}
         queries = queries[[row[id(view)] for view in views]]
         bounds = np.cumsum([0, *map(len, sets)])
@@ -373,8 +393,7 @@ class TrainedSearchEngine:
         new = [f for f in todo if f not in known]
         scores = {}
         if new:
-            vectors = tile_search.frame_vectors(self.search_index, np.array(new))
-            best = tile_search.scores(vectors, readings).max(axis=0)
+            best = tile_search.rescore(self.search_index, readings, np.array(new)).max(axis=0)
             scores = dict(zip(new, best.tolist()))
         for f, alignment in zip(todo, align_pool.map(partial(self.locate, query), todo)):
             known[f] = (f, known[f][1] if f in known else scores[f], alignment)
@@ -452,7 +471,7 @@ def home():
 def health():
     # Return a lightweight readiness and index-size check.
     return jsonify(status="ready", movies=len(engine.movies), frames=engine.searchable_frames,
-                   vectors=engine.vectors, model="Curtain ResNet-18 · combined tiles")
+                   vectors=engine.vectors, model=f"Curtain {engine.backbone_label} · combined tiles")
 
 
 @app.get("/api/movies")
@@ -497,9 +516,12 @@ def search_stream():
     @stream_with_context
     def generate():
         # Keep the Flask request context while forwarding engine events.
+        # Serialize heavy searches so PyTorch/FAISS threads don't contend,
+        # while static pages and frame thumbnails serve concurrently.
         try:
-            for event in engine.search_stream(data, shots):
-                yield json.dumps(event, separators=(",", ":")) + "\n"
+            with search_lock:
+                for event in engine.search_stream(data, shots):
+                    yield json.dumps(event, separators=(",", ":")) + "\n"
         except Image.DecompressionBombError:
             # Pillow refuses images over 2 x MAX_IMAGE_PIXELS (~179 MP) to protect memory.
             yield json.dumps({"type": "error", "error": "That image has too many pixels to search "
@@ -730,7 +752,7 @@ def main() -> None:
     global engine
     args = parse_args()
     engine = TrainedSearchEngine(DEFAULT_CHECKPOINT)
-    app.run(host=args.host, port=args.port, threaded=False)
+    app.run(host=args.host, port=args.port, threaded=True)
 
 
 if __name__ == "__main__":

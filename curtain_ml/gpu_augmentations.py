@@ -127,8 +127,9 @@ class GpuCombinedAugmenter:
     def _padded_batch(
         self, frames: PaddedFrames, device: torch.device
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        # Asynchronous when the loader pinned the pixels; sizes are CPU-side.
-        batch = frames.pixels.to(device, non_blocking=True)
+        # Asynchronous when the loader pinned the pixels; if already staged on
+        # `device` (e.g. via a prefetch copy stream), skip the H2D transfer.
+        batch = frames.pixels if frames.pixels.device == device else frames.pixels.to(device, non_blocking=True)
         sizes = frames.sizes.to(device=device, dtype=torch.float32, non_blocking=True)
         heights, widths = sizes.unbind(dim=1)
         working_dtype = torch.float16 if device.type == "cuda" else torch.float32
@@ -272,45 +273,68 @@ class GpuCombinedAugmenter:
     def _overlay(self, images: torch.Tensor) -> torch.Tensor:
         """Subtitles or a logo (35%), or a phone/player UI bar (10%), on [0, 1] views.
 
-        Every view is computed and masked with torch.where (no .any() branches
-        or boolean indexing): no device syncs, and torch.compile sees one graph."""
+        Static-sized slices of a random permutation operate only on the affected
+        fraction of the batch with zero device syncs and static compile shapes."""
         device = images.device
         count = len(images)
-        draw = torch.rand(count, device=device)
-        text = (draw < 0.35)[:, None, None, None]
-        if self._bank_device is None or self._bank_device.device != device \
-                or self._bank_device.dtype != images.dtype:
-            self._bank_device = self.bank.to(device=device, dtype=images.dtype)
-        pick = self._bank_device[torch.randint(len(self._bank_device), (count,), device=device)]
-        alpha = pick[:, 3:4]
-        images = torch.where(text, images * (1 - alpha) + pick[:, :3] * alpha, images)
-        bar = (draw >= 0.35) & (draw < 0.45)
-        rows = torch.arange(self.image_size, device=device)[None, :]
-        height = (self._uniform(count, 0.03, 0.10, device) * self.image_size)[:, None]
-        top = torch.rand(count, device=device)[:, None] < 0.5
-        covered = torch.where(top, rows < height, rows >= self.image_size - height) & bar[:, None]
-        shade = torch.where(torch.rand(count, device=device) < 0.7, 0.0, 0.95).to(images.dtype)
-        return torch.where(covered[:, None, :, None], shade[:, None, None, None], images)
+        n_text = round(count * 0.35)
+        n_bar = min(count - n_text, round(count * 0.10))
+        if n_text == 0 and n_bar == 0:
+            return images
+        perm = torch.randperm(count, device=device)
+        if n_text > 0:
+            if self._bank_device is None or self._bank_device.device != device \
+                    or self._bank_device.dtype != images.dtype:
+                self._bank_device = self.bank.to(device=device, dtype=images.dtype)
+            idx_t = perm[:n_text]
+            sub = images.index_select(0, idx_t)
+            pick = self._bank_device[torch.randint(len(self._bank_device), (n_text,), device=device)]
+            alpha = pick[:, 3:4]
+            images = images.index_copy(0, idx_t, sub * (1 - alpha) + pick[:, :3] * alpha)
+        if n_bar > 0:
+            idx_b = perm[n_text : n_text + n_bar]
+            sub = images.index_select(0, idx_b)
+            rows = torch.arange(self.image_size, device=device)[None, :]
+            height = (self._uniform(n_bar, 0.03, 0.10, device) * self.image_size)[:, None]
+            top = torch.rand(n_bar, device=device)[:, None] < 0.5
+            covered = torch.where(top, rows < height, rows >= self.image_size - height)
+            shade = torch.where(torch.rand(n_bar, device=device) < 0.7, 0.0, 0.95).to(images.dtype)
+            images = images.index_copy(
+                0, idx_b, torch.where(covered[:, None, :, None], shade[:, None, None, None], sub)
+            )
+        return images
 
     def _texture(self, images: torch.Tensor, clean: torch.Tensor) -> torch.Tensor:
         """Film grain (30%) or sharpening (15%), not on clean views."""
         device = images.device
         count = len(images)
-        draw = torch.rand(count, device=device)
-        # Both computed for every view and masked (see _overlay).
-        grain = (draw < 0.30) & ~clean
-        # Grain is a few pixels across: noise at half size, upsampled;
-        # strongest in the mid-tones.
-        half = self.image_size // 2
-        noise = torch.randn(count, 1, half, half, device=device, dtype=images.dtype)
-        noise = functional.interpolate(noise, size=(self.image_size,) * 2, mode="bilinear")
-        amount = self._uniform(count, 0.01, 0.05, device).to(images.dtype)[:, None, None, None]
-        weight = 4 * images.mean(dim=1, keepdim=True) * (1 - images.mean(dim=1, keepdim=True))
-        images = torch.where(grain[:, None, None, None], (images + noise * amount * (0.4 + weight)).clamp(0, 1), images)
-        sharpen = (draw >= 0.30) & (draw < 0.45) & ~clean
-        amount = self._uniform(count, 0.3, 1.0, device).to(images.dtype)[:, None, None, None]
-        sharp = (images + (images - self._blur(images)) * amount).clamp(0, 1)
-        return torch.where(sharpen[:, None, None, None], sharp, images)
+        n_grain = round(count * 0.30)
+        n_sharp = min(count - n_grain, round(count * 0.15))
+        if n_grain == 0 and n_sharp == 0:
+            return images
+        perm = torch.randperm(count, device=device)
+        if n_grain > 0:
+            # Grain is a few pixels across: noise at half size, upsampled;
+            # strongest in the mid-tones.
+            idx_g = perm[:n_grain]
+            sub = images.index_select(0, idx_g)
+            half = self.image_size // 2
+            noise = torch.randn(n_grain, 1, half, half, device=device, dtype=images.dtype)
+            noise = functional.interpolate(noise, size=(self.image_size,) * 2, mode="bilinear")
+            amount = self._uniform(n_grain, 0.01, 0.05, device).to(images.dtype)[:, None, None, None]
+            mean_luma = sub.mean(dim=1, keepdim=True)
+            weight = 4 * mean_luma * (1 - mean_luma)
+            grainy = (sub + noise * amount * (0.4 + weight)).clamp(0, 1)
+            keep = (~clean.index_select(0, idx_g))[:, None, None, None]
+            images = images.index_copy(0, idx_g, torch.where(keep, grainy, sub))
+        if n_sharp > 0:
+            idx_s = perm[n_grain : n_grain + n_sharp]
+            sub = images.index_select(0, idx_s)
+            amount = self._uniform(n_sharp, 0.3, 1.0, device).to(images.dtype)[:, None, None, None]
+            sharp = (sub + (sub - self._blur(sub)) * amount).clamp(0, 1)
+            keep = (~clean.index_select(0, idx_s))[:, None, None, None]
+            images = images.index_copy(0, idx_s, torch.where(keep, sharp, sub))
+        return images
 
     def _appearance(self, images: torch.Tensor, overlay: bool = False) -> torch.Tensor:
         """Apply lighting, blur, degradation, quantization, and normalization
@@ -380,35 +404,45 @@ class GpuCombinedAugmenter:
             graded = (torch.rand(count, device=device) < 0.5) & ~clean
             images = torch.where(graded[:, None, None, None], self._web_grade(images, luma), images)
 
-        blur_mask = ((torch.rand(count, device=device) < 0.20) & ~clean)[
-            :, None, None, None
-        ]
-        images = torch.where(blur_mask, self._blur(images), images)
+        n_blur = round(count * 0.20)
+        if n_blur > 0:
+            idx_blur = torch.randperm(count, device=device)[:n_blur]
+            sub = images.index_select(0, idx_blur)
+            keep = (~clean.index_select(0, idx_blur))[:, None, None, None]
+            images = images.index_copy(0, idx_blur, torch.where(keep, self._blur(sub), sub))
 
-        degradation_draw = torch.rand(count, device=device)
-        for upper, resolution_scale in ((0.17, 0.50), (0.34, 0.65), (0.50, 0.80)):
-            lower = upper - 0.17
-            mask = (
-                (degradation_draw >= lower)
-                & (degradation_draw < upper)
-                & ~clean
-            )[:, None, None, None]
-            reduced_size = max(1, round(self.image_size * resolution_scale))
-            reduced = functional.interpolate(
-                images,
-                size=(reduced_size, reduced_size),
-                mode="bilinear",
-                align_corners=False,
-                antialias=True,
-            )
-            restored = functional.interpolate(
-                reduced,
-                size=(self.image_size, self.image_size),
-                mode="bilinear",
-                align_corners=False,
-                antialias=True,
-            )
-            images = torch.where(mask, restored, images)
+        # Static-sized slices of a random permutation run antialias resize only
+        # on the ~50% of views that keep it (6x less work than resizing 100% 3x)
+        # with zero device syncs and static torch.compile shapes.
+        n50 = round(count * 0.17)
+        n65 = min(count - n50, round(count * 0.17))
+        n80 = min(count - n50 - n65, round(count * 0.16))
+        if n50 + n65 + n80 > 0:
+            perm = torch.randperm(count, device=device)
+            offset = 0
+            for span, resolution_scale in ((n50, 0.50), (n65, 0.65), (n80, 0.80)):
+                if span == 0:
+                    continue
+                idx = perm[offset : offset + span]
+                offset += span
+                sub = images.index_select(0, idx)
+                reduced_size = max(1, round(self.image_size * resolution_scale))
+                reduced = functional.interpolate(
+                    sub,
+                    size=(reduced_size, reduced_size),
+                    mode="bilinear",
+                    align_corners=False,
+                    antialias=True,
+                )
+                restored = functional.interpolate(
+                    reduced,
+                    size=(self.image_size, self.image_size),
+                    mode="bilinear",
+                    align_corners=False,
+                    antialias=True,
+                )
+                keep = (~clean.index_select(0, idx))[:, None, None, None]
+                images = images.index_copy(0, idx, torch.where(keep, restored, sub))
 
         # GPU-friendly codec simulation: quality-dependent color quantization.
         compression_mask = ((torch.rand(count, device=device) < 0.70) & ~clean)[
