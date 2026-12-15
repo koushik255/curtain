@@ -66,8 +66,11 @@ ALIGN_CANDIDATES = int(os.environ.get("CURTAIN_ALIGN_CANDIDATES", 40))
 FAST_CASCADE = os.environ.get("CURTAIN_FAST_CASCADE", "1") != "0"
 FAST_NPROBE = int(os.environ.get("CURTAIN_FAST_NPROBE", 32))
 FAST_CANDIDATES = int(os.environ.get("CURTAIN_FAST_CANDIDATES", 128))
-FAST_NEIGHBOUR_TOP = int(os.environ.get("CURTAIN_FAST_NEIGHBOUR_TOP", 10))
-FAST_STRONG_POINTS = 25
+FAST_NEIGHBOUR_TOP = int(os.environ.get("CURTAIN_FAST_NEIGHBOUR_TOP", 0))
+FAST_MAX_RESCORE = int(os.environ.get("CURTAIN_FAST_MAX_RESCORE", 160))
+FAST_STRONG_POINTS = 30
+ORB_FAST = os.environ.get("CURTAIN_ORB_FAST", "1") != "0"
+ORB_STRONG_POINTS = 30
 # Scene search (rcmindex/scene_search.py): after the confirmed matches, the
 # films with the most similar scene, for screenshots of moments we don't have
 # (stills, other angles). Off unless CURTAIN_SCENE_INDEX names an index folder;
@@ -266,12 +269,12 @@ class TrainedSearchEngine:
         decoded = time.perf_counter()
         yield {"type": "stage", "stage": "decoded", "elapsed_ms": (decoded - started) * 1000}
 
-        # Overlap query SIFT extraction with embedding + FAISS search.
-        query_future = align_pool.submit(align.features, np.asarray(image.convert("L")))
         embed_cache: dict[int, np.ndarray] = {}
         align_cache: dict[int, tuple] = {}
 
         if FAST_CASCADE:
+            # Keep all 8 physical cores free during ONNX Runtime embedding (no
+            # competing 16-thread OpenCV SIFT background task).
             t_e0 = time.perf_counter()
             fast_sets = tile_search.fast_query_sets(image)
             fast_readings = self.embed_sets(fast_sets, embed_cache)
@@ -287,32 +290,63 @@ class TrainedSearchEngine:
             t_s0 = time.perf_counter()
             if shots:
                 found = tile_search.search(self.search_index, fast_readings, candidates=FAST_CANDIDATES,
-                                           top=SHOT_FRAMES, nprobe=FAST_NPROBE, neighbour_top=FAST_NEIGHBOUR_TOP)
+                                           top=SHOT_FRAMES, nprobe=FAST_NPROBE,
+                                           neighbour_top=FAST_NEIGHBOUR_TOP, max_rescore=FAST_MAX_RESCORE)
                 found = tile_search.by_shot(self.search_index, found)[:ALIGN_CANDIDATES]
             else:
                 found = tile_search.search(self.search_index, fast_readings, candidates=FAST_CANDIDATES,
-                                           top=ALIGN_CANDIDATES, nprobe=FAST_NPROBE, neighbour_top=FAST_NEIGHBOUR_TOP)
+                                           top=ALIGN_CANDIDATES, nprobe=FAST_NPROBE,
+                                           neighbour_top=FAST_NEIGHBOUR_TOP, max_rescore=FAST_MAX_RESCORE)
             search_s = time.perf_counter() - t_s0
 
             t_a0 = time.perf_counter()
-            query = query_future.result()
-            alignments = self.align_candidates(query, found, cache=align_cache, stop_at_first=True)
-            confirmed_fast = any(a[0] >= FAST_STRONG_POINTS for a in alignments)
-            if confirmed_fast:
-                order = align.rerank(found[:len(alignments)], alignments)
-                order += range(len(alignments), len(found))
-                ranked = self.refine(
-                    query,
-                    [(*found[i], alignments[i] if i < len(alignments) else None) for i in order],
-                    fast_readings,
-                    cache=align_cache,
-                )
-                if shots:
-                    ranked = tile_search.by_shot(self.search_index, ranked)
-                ranked = ranked[:RESULTS]
-                align_s = time.perf_counter() - t_a0
-            else:
-                align_s = time.perf_counter() - t_a0
+            gray = np.asarray(image.convert("L"))
+            confirmed_fast = False
+            cascade_mode = "full"
+            query: align.Features | None = None
+
+            # Try ultra-fast ORB (~4 ms/frame) on top ALIGN_FAST candidates first.
+            if ORB_FAST and found:
+                orb_q = align.orb_features(gray)
+                orb_cache: dict[int, tuple] = {}
+                orb_top = min(ALIGN_FAST, len(found))
+                orb_aligns = self._locate_batch(orb_q, [idx for idx, _ in found[:orb_top]], orb_cache, orb=True)
+                if any(a[0] >= ORB_STRONG_POINTS for a in orb_aligns):
+                    order = align.rerank(found[:len(orb_aligns)], orb_aligns)
+                    order += range(len(orb_aligns), len(found))
+                    ranked = self.refine(
+                        orb_q,
+                        [(*found[i], orb_aligns[i] if i < len(orb_aligns) else None) for i in order],
+                        fast_readings,
+                        cache=orb_cache,
+                        orb=True,
+                    )
+                    if shots:
+                        ranked = tile_search.by_shot(self.search_index, ranked)
+                    ranked = ranked[:RESULTS]
+                    confirmed_fast = True
+                    cascade_mode = "fast-orb"
+
+            if not confirmed_fast:
+                query = align.features(gray)
+                alignments = self.align_candidates(query, found, cache=align_cache, stop_at_first=True)
+                confirmed_fast = any(a[0] >= FAST_STRONG_POINTS for a in alignments)
+                if confirmed_fast:
+                    order = align.rerank(found[:len(alignments)], alignments)
+                    order += range(len(alignments), len(found))
+                    ranked = self.refine(
+                        query,
+                        [(*found[i], alignments[i] if i < len(alignments) else None) for i in order],
+                        fast_readings,
+                        cache=align_cache,
+                    )
+                    if shots:
+                        ranked = tile_search.by_shot(self.search_index, ranked)
+                    ranked = ranked[:RESULTS]
+                    cascade_mode = "fast-sift"
+
+            align_s = time.perf_counter() - t_a0
+            if not confirmed_fast:
                 # Fall back to full readings + full FAISS + top-40 SIFT + scene search,
                 # reusing embeddings and SIFT alignments already computed in Pass 1.
                 t_e1 = time.perf_counter()
@@ -337,6 +371,8 @@ class TrainedSearchEngine:
                 search_s += time.perf_counter() - t_s1
 
                 t_a1 = time.perf_counter()
+                if query is None:
+                    query = align.features(gray)
                 alignments = self.align_candidates(query, found, cache=align_cache)
                 order = align.rerank(found[:len(alignments)], alignments)
                 order += range(len(alignments), len(found))
@@ -376,7 +412,7 @@ class TrainedSearchEngine:
                     "comparison_ms": search_s * 1000,
                     "alignment_ms": align_s * 1000,
                     "server_total_ms": (finished - started) * 1000,
-                    "cascade": "fast" if confirmed_fast else "full",
+                    "cascade": cascade_mode,
                 },
             }
             return
@@ -391,7 +427,7 @@ class TrainedSearchEngine:
             "model": self.backbone_label,
         }
 
-        ranked, searched = self.rank(image, readings, shots, query=query_future.result())
+        ranked, searched = self.rank(image, readings, shots)
         finished = time.perf_counter()
         yield {
             "type": "progress",
@@ -527,13 +563,21 @@ class TrainedSearchEngine:
         frame = align.frame_features(path)
         return (*align.align(query, frame), frame.size)
 
+    def locate_orb(self, query: align.Features, index: int) -> tuple:
+        path = self.frame_path(index)
+        if path is None:
+            return 0, None, (0, 0)
+        frame = align.orb_frame_features(path)
+        return (*align.orb_align(query, frame), frame.size)
+
     def _locate_batch(self, query: align.Features, indices: list[int],
-                      cache: dict[int, tuple] | None = None) -> list[tuple]:
+                      cache: dict[int, tuple] | None = None, orb: bool = False) -> list[tuple]:
+        fn = self.locate_orb if orb else self.locate
         if cache is None:
-            return list(align_pool.map(partial(self.locate, query), indices))
+            return list(align_pool.map(partial(fn, query), indices))
         missing = [idx for idx in indices if idx not in cache]
         if missing:
-            for idx, res in zip(missing, align_pool.map(partial(self.locate, query), missing)):
+            for idx, res in zip(missing, align_pool.map(partial(fn, query), missing)):
                 cache[idx] = res
         return [cache[idx] for idx in indices]
 
@@ -554,12 +598,11 @@ class TrainedSearchEngine:
         return alignments
 
     def refine(self, query: align.Features, ranked: list[tuple], readings: list[np.ndarray],
-               cache: dict[int, tuple] | None = None) -> list[tuple]:
+               cache: dict[int, tuple] | None = None, orb: bool = False) -> list[tuple]:
         # ranked: (frame, score, alignment or None), best first. A confirmed
         # first frame is the right shot, but at 2 fps its neighbours look
-        # nearly the same: hill-climb from `first` checking +/-1 first (2 frames
-        # instead of all 8), only stepping further along a winning direction up
-        # to NEIGHBOURS.
+        # nearly the same: hill-climb from `first` checking +/-1, +/-2 first
+        # (4 frames in parallel), stepping outward only if an outer frame wins.
         if not ranked or not ranked[0][2] or ranked[0][2][0] < align.VERIFIED_POINTS:
             return ranked
         first = ranked[0][0]
@@ -575,7 +618,7 @@ class TrainedSearchEngine:
             if new:
                 best_scores = tile_search.rescore(self.search_index, readings, np.array(new)).max(axis=0)
                 scores = dict(zip(new, best_scores.tolist()))
-            for f, alignment in zip(todo, self._locate_batch(query, todo, cache)):
+            for f, alignment in zip(todo, self._locate_batch(query, todo, cache, orb=orb)):
                 known[f] = (f, known[f][1] if f in known else scores[f], alignment)
 
         # Hill-climb from `first`: check +/-1 and +/-2 in one 4-frame parallel

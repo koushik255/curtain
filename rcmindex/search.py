@@ -458,7 +458,8 @@ def neighbours(engine: dict, frames: np.ndarray, reach: int = NEIGHBOURS) -> np.
 
 def candidate_frames(engine: dict, queries: np.ndarray | list[np.ndarray],
                      count: int = CANDIDATES, nprobe: int | None = None,
-                     neighbour_top: int = NEIGHBOUR_TOP) -> tuple[np.ndarray, np.ndarray]:
+                     neighbour_top: int = NEIGHBOUR_TOP,
+                     max_rescore: int | None = None) -> tuple[np.ndarray, np.ndarray]:
     """(frame ids, exact scores): the frames of the count FAISS tiles per
     query image, plus the neighbours of the best neighbour_top of them. Given
     several readings of a query (query_sets), every candidate is scored for
@@ -480,10 +481,31 @@ def candidate_frames(engine: dict, queries: np.ndarray | list[np.ndarray],
     unique_q = np.ascontiguousarray(unique_rows, dtype=np.float32)
     if nprobe is not None:
         params = faiss.SearchParametersIVF(nprobe=nprobe)
-        _, ids = engine["index"].search(unique_q, count, params=params)
+        dists, ids = engine["index"].search(unique_q, count, params=params)
     else:
-        _, ids = engine["index"].search(unique_q, count)
-    frames = active_frames(engine, np.unique(ids[ids >= 0] // engine["stride"]))
+        dists, ids = engine["index"].search(unique_q, count)
+    valid = ids >= 0
+    raw_frames = ids[valid] // engine["stride"]
+    if max_rescore is not None and len(raw_frames) > 0:
+        uniq_f, inv = np.unique(raw_frames, return_inverse=True)
+        active = engine.get("active_movies")
+        if active is not None:
+            movie = np.searchsorted(engine["firsts"], uniq_f, side="right") - 1
+            keep_mask = active[movie]
+        else:
+            keep_mask = np.ones(len(uniq_f), dtype=bool)
+        if int(keep_mask.sum()) > max_rescore:
+            # Rank candidate frames by summed positive PQ score across views
+            # (rewards frames hit by multiple query pieces) before NVMe reads.
+            pq_scores = np.zeros(len(uniq_f), dtype=np.float32)
+            np.add.at(pq_scores, inv, np.maximum(dists[valid], 0.0))
+            pq_scores[~keep_mask] = -1.0
+            top_idx = np.argpartition(-pq_scores, max_rescore)[:max_rescore]
+            frames = np.sort(uniq_f[top_idx])
+        else:
+            frames = uniq_f[keep_mask]
+    else:
+        frames = active_frames(engine, np.unique(raw_frames))
     if len(frames) == 0:
         return frames, np.empty(0, dtype=np.float32)
 
@@ -500,13 +522,14 @@ def candidate_frames(engine: dict, queries: np.ndarray | list[np.ndarray],
 
 def search(engine: dict, queries: np.ndarray | list[np.ndarray], candidates: int = CANDIDATES,
            top: int = 5, nprobe: int | None = None,
-           neighbour_top: int = NEIGHBOUR_TOP) -> list[tuple[int, float]]:
+           neighbour_top: int = NEIGHBOUR_TOP,
+           max_rescore: int | None = None) -> list[tuple[int, float]]:
     """queries: [q, 128] unit vectors for one search, the whole query image
     first, then its pieces; or a list of those, one per reading (query_sets).
     Returns [(frame id, score)] best first."""
     if not isinstance(queries, list):
         queries = np.ascontiguousarray(queries, dtype=np.float32)
     frames, score = candidate_frames(engine, queries, candidates, nprobe=nprobe,
-                                     neighbour_top=neighbour_top)
+                                     neighbour_top=neighbour_top, max_rescore=max_rescore)
     order = np.argsort(-score)[:top]
     return [(int(frames[i]), float(score[i])) for i in order]

@@ -16,7 +16,9 @@ import cv2
 import numpy as np
 
 WORK_SIDE = 640           # images are matched at most this large
-RATIO = 0.75              # Lowe's ratio test
+RATIO = 0.75              # Lowe's ratio test (SIFT)
+ORB_RATIO = 0.78          # Lowe's ratio test (ORB binary Hamming)
+ORB_FEATURES = 1500       # ~4x faster than SIFT; max false-positive ~8 pts
 MIN_POINTS = 8            # fewer agreeing points: no box
 VERIFIED_POINTS = 15      # at least this many: treat the match as confirmed
 
@@ -47,16 +49,32 @@ def frame_features(path: Path) -> Features:
     return features(cv2.imread(str(path), cv2.IMREAD_GRAYSCALE))
 
 
-def align(query: Features, frame: Features) -> tuple[int, list[float] | None]:
-    """(agreeing points, CSS-style matrix [a, b, c, d, e, f] or None).
+def orb_features(image: np.ndarray) -> Features:
+    """Fast binary ORB features (~4 ms/frame) for first-pass frame verification."""
+    gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    h, w = gray.shape
+    scale = min(1.0, WORK_SIDE / max(h, w))
+    if scale < 1:
+        gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    keypoints, descriptors = cv2.ORB_create(nfeatures=ORB_FEATURES, fastThreshold=12).detectAndCompute(gray, None)
+    points = (
+        np.float32([k.pt for k in keypoints]).reshape(-1, 2) / scale
+        if keypoints else np.empty((0, 2), dtype=np.float32)
+    )
+    return Features(points, descriptors, (w, h))
 
-    The matrix maps query pixels to frame pixels: x' = a x + c y + e,
-    y' = b x + d y + f, which is exactly CSS transform: matrix(a, b, c, d, e, f).
-    """
+
+# ORB descriptors are 32 bytes each (~50 KB/frame vs ~300 KB for SIFT).
+@lru_cache(maxsize=2048)
+def orb_frame_features(path: Path) -> Features:
+    return orb_features(cv2.imread(str(path), cv2.IMREAD_GRAYSCALE))
+
+
+def _align_descriptors(query: Features, frame: Features, norm: int, ratio: float) -> tuple[int, list[float] | None]:
     if query.descriptors is None or frame.descriptors is None or len(query.keypoints) < 4 or len(frame.keypoints) < 4:
         return 0, None
-    pairs = cv2.BFMatcher(cv2.NORM_L2).knnMatch(query.descriptors, frame.descriptors, k=2)
-    good = [m for m, n in (p for p in pairs if len(p) == 2) if m.distance < RATIO * n.distance]
+    pairs = cv2.BFMatcher(norm).knnMatch(query.descriptors, frame.descriptors, k=2)
+    good = [m for m, n in (p for p in pairs if len(p) == 2) if m.distance < ratio * n.distance]
     if len(good) < MIN_POINTS:
         return len(good), None
     src = query.keypoints[[m.queryIdx for m in good]]
@@ -68,6 +86,20 @@ def align(query: Features, frame: Features) -> tuple[int, list[float] | None]:
         return points, None
     return points, [float(matrix[0, 0]), float(matrix[1, 0]), float(matrix[0, 1]),
                     float(matrix[1, 1]), float(matrix[0, 2]), float(matrix[1, 2])]
+
+
+def align(query: Features, frame: Features) -> tuple[int, list[float] | None]:
+    """(agreeing points, CSS-style matrix [a, b, c, d, e, f] or None).
+
+    The matrix maps query pixels to frame pixels: x' = a x + c y + e,
+    y' = b x + d y + f, which is exactly CSS transform: matrix(a, b, c, d, e, f).
+    """
+    return _align_descriptors(query, frame, cv2.NORM_L2, RATIO)
+
+
+def orb_align(query: Features, frame: Features) -> tuple[int, list[float] | None]:
+    """Fast Hamming-distance ORB alignment returning the same (points, matrix) format."""
+    return _align_descriptors(query, frame, cv2.NORM_HAMMING, ORB_RATIO)
 
 
 def rerank(candidates: list, alignments: list[tuple]) -> list[int]:
