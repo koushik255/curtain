@@ -283,7 +283,8 @@ def load(directory: Path = FAISS_DIR, nprobe: int = 64) -> dict:
     movies = catalog["movies"]
     # Each movie maps two .npy files (tiles + whole); raise soft FD limit so
     # large catalogs (800+ movies) do not fail with EMFILE under default 1024.
-    need_fds = len(movies) * 2 + 512
+    has_merged = bool(movies) and "vectors" in movies[0]
+    need_fds = len(movies) * (1 if has_merged else 2) + 512
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     if soft < need_fds and (hard == resource.RLIM_INFINITY or hard > soft):
         target = need_fds if hard == resource.RLIM_INFINITY else min(hard, need_fds)
@@ -310,6 +311,16 @@ def load(directory: Path = FAISS_DIR, nprobe: int = 64) -> dict:
     excluded = json.loads(EXCLUSIONS_FILE.read_text())
     if not isinstance(excluded, dict) or not all(isinstance(k, str) and isinstance(v, str) for k,v in excluded.items()):
         raise ValueError('Source exclusions must map collection/movie names to reasons')
+    vector_scale = float(catalog.get("vector_scale", 1.0))
+    if has_merged:
+        vectors = [np.load(m["vectors"], mmap_mode="r") for m in movies]
+        vector_dtype = vectors[0].dtype
+        tiles = whole = None
+    else:
+        vectors = None
+        tiles = [np.load(m["tiles"], mmap_mode="r") for m in movies]
+        whole = [np.load(m["global"], mmap_mode="r") for m in movies]
+        vector_dtype = tiles[0].dtype if tiles else np.dtype(np.float16)
     return {
         "excluded_sources": excluded,
         "active_movies": np.array([m['movie'] not in excluded for m in movies], dtype=bool),
@@ -320,8 +331,11 @@ def load(directory: Path = FAISS_DIR, nprobe: int = 64) -> dict:
         "stride": catalog["id_stride"],
         "firsts": np.array([m["first"] for m in movies]),
         "ends": np.array([m["first"] + m["frames"] for m in movies]),
-        "tiles": [np.load(m["tiles"], mmap_mode="r") for m in movies],
-        "whole": [np.load(m["global"], mmap_mode="r") for m in movies],
+        "vectors": vectors,
+        "vector_scale": vector_scale,
+        "vector_dtype": vector_dtype,
+        "tiles": tiles,
+        "whole": whole,
     }
 
 
@@ -342,12 +356,16 @@ def _frame_vectors_into(engine: dict, frames: np.ndarray, dtype: np.dtype) -> np
     movie = np.searchsorted(engine["firsts"], frames, side="right") - 1
     rows = frames - engine["firsts"][movie]
     out = np.empty((len(frames), 50, 128), dtype=dtype)
+    merged = engine.get("vectors")
 
     def read(chunk: np.ndarray) -> None:
         for m in np.unique(movie[chunk]):
             pick = chunk[movie[chunk] == m]  # rows ascending: sorted reads from the mmap
-            out[pick, :49] = engine["tiles"][m][rows[pick]]
-            out[pick, 49] = engine["whole"][m][rows[pick]]
+            if merged is not None:
+                out[pick] = merged[m][rows[pick]]
+            else:
+                out[pick, :49] = engine["tiles"][m][rows[pick]]
+                out[pick, 49] = engine["whole"][m][rows[pick]]
     list(READERS.map(read, np.array_split(np.lexsort((rows, movie)), READ_THREADS)))
     return out
 
@@ -355,20 +373,26 @@ def _frame_vectors_into(engine: dict, frames: np.ndarray, dtype: np.dtype) -> np
 def frame_vectors(engine: dict, frames: np.ndarray) -> np.ndarray:
     """[len(frames), 50, 128] float32: 49 tiles then the whole frame.
 
-    The arrays (~90 GB) don't fit in RAM, so most rows are page faults on the
-    NVMe; READERS threads fault in parallel (4x faster than one at a time)."""
-    return _frame_vectors_into(engine, frames, np.float32)
+    The arrays don't fit in RAM, so most rows are page faults on the NVMe;
+    READERS threads fault in parallel (4x faster than one at a time)."""
+    out = _frame_vectors_into(engine, frames, np.float32)
+    scale = engine.get("vector_scale", 1.0)
+    if scale != 1.0:
+        out *= np.float32(1.0 / scale)
+    return out
 
 
 _RESCORE_CHUNK = 128  # 128 frames * 50 * 128 * 4 B = 3.2 MiB -> stays L3-resident
 
 
-def scores(vectors: np.ndarray, queries: np.ndarray | list[np.ndarray]) -> np.ndarray:
-    """Exact score of each frame's [50, 128] vectors (fp16 or fp32) for queries
-    (the whole image first), or [readings, frames] for a list of readings.
+def scores(vectors: np.ndarray, queries: np.ndarray | list[np.ndarray], scale: float = 1.0) -> np.ndarray:
+    """Exact score of each frame's [50, 128] vectors (int8, fp16, or fp32) for
+    queries (the whole image first), or [readings, frames] for a list of readings.
     Scores in L3-cache-sized chunks using PyTorch's F16C/MKL path when present."""
     readings = queries if isinstance(queries, list) else [queries]
     views = np.ascontiguousarray(np.concatenate(readings), dtype=np.float32)
+    if scale != 1.0:
+        views = views * np.float32(1.0 / scale)
     n_frames = len(vectors)
     n_views = len(views)
     best = np.empty((n_frames, n_views), dtype=np.float32)
@@ -417,9 +441,11 @@ def scores(vectors: np.ndarray, queries: np.ndarray | list[np.ndarray]) -> np.nd
 
 def rescore(engine: dict, queries: np.ndarray | list[np.ndarray], frames: np.ndarray) -> np.ndarray:
     """Exact score of each frame id for queries (the whole image first).
-    Reads fp16 vectors directly from mmap (half the RAM and page faults) and
-    widens to fp32 per L3-resident chunk inside scores()."""
-    return scores(_frame_vectors_into(engine, frames, np.float16), queries)
+    Reads native dtype (int8 or fp16) directly from mmap and widens to fp32
+    per L3-resident chunk inside scores()."""
+    dtype = engine.get("vector_dtype", np.float16)
+    scale = engine.get("vector_scale", 1.0)
+    return scores(_frame_vectors_into(engine, frames, dtype), queries, scale=scale)
 
 
 def neighbours(engine: dict, frames: np.ndarray, reach: int = NEIGHBOURS) -> np.ndarray:
