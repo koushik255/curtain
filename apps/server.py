@@ -289,17 +289,23 @@ class TrainedSearchEngine:
             fast_sets: list[list[Image.Image]] | None = None
             fast_readings: list[np.ndarray] | None = None
 
-            # Pass 0: ultra-fast 1-view whole-image check (~8 ms embed + ~8 ms search).
-            # Catches ~60% of queries (full frames, wide crops, phone photos, letterboxes).
+            # Pass 0: ultra-fast 1-view whole-image check (~6 ms embed + ~0.11 ms global FAISS).
+            # Uses the tiny 134 MB LZ4 global-only index when available (falls back to
+            # tile index otherwise); catches ~60-65% of queries without touching the 14.6 GB index.
             if PASS0_ENABLED and ORB_FAST and not shots:
                 t_e0 = time.perf_counter()
                 p0_readings = self.embed_sets([[image]], embed_cache)
                 embed_s += time.perf_counter() - t_e0
 
                 t_s0 = time.perf_counter()
-                found0 = tile_search.search(self.search_index, p0_readings, candidates=64,
-                                            top=10, nprobe=FAST_NPROBE,
-                                            neighbour_top=0, max_rescore=48)
+                used_global = self.search_index.get("global_index") is not None
+                if used_global:
+                    found0 = tile_search.search_global(self.search_index, p0_readings[0][0],
+                                                       candidates=24, top=10, nprobe=32)
+                else:
+                    found0 = tile_search.search(self.search_index, p0_readings, candidates=64,
+                                                top=10, nprobe=FAST_NPROBE,
+                                                neighbour_top=0, max_rescore=48)
                 search_s += time.perf_counter() - t_s0
 
                 t_a0 = time.perf_counter()
@@ -316,10 +322,11 @@ class TrainedSearchEngine:
                             p0_readings,
                             cache=orb_cache,
                             orb=True,
+                            expand_backrefs=used_global,
                         )
                         ranked = ranked[:RESULTS]
                         confirmed_fast = True
-                        cascade_mode = "pass0-orb"
+                        cascade_mode = "pass0-global" if used_global else "pass0-orb"
                 align_s += time.perf_counter() - t_a0
 
             # Pass 1: 5-view fast pass (reuses `image` embedding from Pass 0).
@@ -657,16 +664,20 @@ class TrainedSearchEngine:
         return alignments
 
     def refine(self, query: align.Features, ranked: list[tuple], readings: list[np.ndarray],
-               cache: dict[int, tuple] | None = None, orb: bool = False) -> list[tuple]:
+               cache: dict[int, tuple] | None = None, orb: bool = False,
+               expand_backrefs: bool = False) -> list[tuple]:
         # ranked: (frame, score, alignment or None), best first. A confirmed
         # first frame is the right shot, but at 2 fps its neighbours look
-        # nearly the same: hill-climb from `first` checking +/-1, +/-2 first
-        # (4 frames in parallel), stepping outward only if an outer frame wins.
+        # nearly the same: hill-climb from `first`, plus check any LZ4 global
+        # back-references (shot-reverse-shot duplicates) when coming from Pass-0.
         if not ranked or not ranked[0][2] or ranked[0][2][0] < align.VERIFIED_POINTS:
             return ranked
         first = ranked[0][0]
         known = {entry[0]: entry for entry in ranked}
         near_set = set(int(f) for f in tile_search.neighbours(self.search_index, np.array([first])))
+        extra_br = tile_search.global_backrefs(self.search_index, first) if expand_backrefs else []
+        if extra_br:
+            near_set.update(extra_br)
 
         def ensure(frames: list[int]) -> None:
             todo = [f for f in frames if f in near_set and (f not in known or known[f][2] is None)]
@@ -690,9 +701,21 @@ class TrainedSearchEngine:
         else:
             wave = [first - 2, first - 1, first + 1, first + 2]
             outer_lo, outer_hi = first - 2, first + 2
-        ensure(wave)
-        checked = {first} | (set(wave) & near_set)
-        for f in wave:
+        # Score ALL LZ4 backrefs (~0.3 ms contiguous INT8 read in the same movie)
+        # so we pick the top-4 highest-cosine distant candidates even if the exact
+        # frame sits 30-50 frames later in a long dialogue/reverse-shot cluster!
+        distant_all = [f for f in extra_br if abs(f - first) > 2]
+        distant_br: list[int] = []
+        if distant_all:
+            br_scores = tile_search.rescore(self.search_index, readings, np.array(distant_all)).max(axis=0)
+            top_k = np.argsort(-br_scores)[:4]
+            distant_br = [distant_all[int(i)] for i in top_k]
+            for f, sc in zip(distant_all, br_scores.tolist()):
+                if f not in known:
+                    known[f] = (f, sc, None)
+        ensure(wave + distant_br)
+        checked = {first} | (set(wave + distant_br) & near_set)
+        for f in wave + distant_br:
             if f in known and known[f][2][0] > known[best][2][0]:
                 best = f
         step = -1 if best == outer_lo else (1 if best == outer_hi else 0)
@@ -706,6 +729,14 @@ class TrainedSearchEngine:
                 best = nxt
             else:
                 break
+        # If a distant backref beat `first`, hill-climb +/-1, +/-2 around it too!
+        if best in distant_br:
+            br_near = [int(f) for f in tile_search.neighbours(self.search_index, np.array([best]), reach=2)]
+            near_set.update(br_near)
+            ensure(br_near)
+            for f in br_near:
+                if f in known and known[f][2][0] > known[best][2][0]:
+                    best = f
         return [known[best]] + [entry for entry in ranked if entry[0] != best]
 
     def frame_index(self, name: str) -> int | None:

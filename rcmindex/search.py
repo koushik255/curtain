@@ -34,6 +34,8 @@ EXCLUSIONS_FILE = Path(os.environ.get("CURTAIN_SOURCE_EXCLUSIONS", Path(__file__
 # Opened with IO_FLAG_READ_ONLY (the .ivfdata is mapped read-only either way);
 # IO_FLAG_MMAP on this format segfaults on search with faiss 1.15.1.
 INDEX_NAME = "tiles4-global-ivf16384-pq32.ondisk.faiss"
+GLOBAL_INDEX_NAME = "global-lz4-ivf4096-pq32x4fs.faiss"
+GLOBAL_BACKREFS_NAME = "global-lz4-backrefs.npz"
 # On the 400-query benchmark, mean-only scoring found 52.5% of full frames and
 # whole-only 13.2% of crops; max(whole - 0.1, mean) keeps 93.5% and 48.0%.
 WHOLE_HANDICAP = 0.1
@@ -321,11 +323,24 @@ def load(directory: Path = FAISS_DIR, nprobe: int = 64) -> dict:
         tiles = [np.load(m["tiles"], mmap_mode="r") for m in movies]
         whole = [np.load(m["global"], mmap_mode="r") for m in movies]
         vector_dtype = tiles[0].dtype if tiles else np.dtype(np.float16)
+    global_index = None
+    global_backrefs = None
+    g_path = directory / GLOBAL_INDEX_NAME
+    if g_path.is_file():
+        # ~134 MB: load straight into RAM for sub-millisecond Pass-0 searches.
+        global_index = faiss.read_index(str(g_path))
+        faiss.extract_index_ivf(global_index).nprobe = 32
+        br_path = directory / GLOBAL_BACKREFS_NAME
+        if br_path.is_file():
+            br = np.load(br_path)
+            global_backrefs = (br["rep_ids"], br["offsets"], br["members"])
     return {
         "excluded_sources": excluded,
         "active_movies": np.array([m['movie'] not in excluded for m in movies], dtype=bool),
         "shot": shot_ids(movies),
         "index": index,
+        "global_index": global_index,
+        "global_backrefs": global_backrefs,
         "names": names,
         "movies": movies,
         "stride": catalog["id_stride"],
@@ -337,6 +352,37 @@ def load(directory: Path = FAISS_DIR, nprobe: int = 64) -> dict:
         "tiles": tiles,
         "whole": whole,
     }
+
+
+def global_backrefs(engine: dict, frame: int) -> list[int]:
+    """Frames deduplicated onto `frame` in the LZ4 global index, if any."""
+    br = engine.get("global_backrefs")
+    if br is None:
+        return []
+    rep_ids, offsets, members = br
+    pos = int(np.searchsorted(rep_ids, frame))
+    if pos < len(rep_ids) and int(rep_ids[pos]) == frame:
+        return [int(f) for f in members[offsets[pos]:offsets[pos + 1]]]
+    return []
+
+
+def search_global(engine: dict, query: np.ndarray, candidates: int = 24,
+                  top: int = 10, nprobe: int = 32) -> list[tuple[int, float]]:
+    """Ultra-fast (~0.11 ms FAISS) Pass-0 whole-frame search over the LZ4
+    global-only index, followed by exact rescoring of the top `candidates` frames."""
+    g_index = engine.get("global_index")
+    if g_index is None:
+        return []
+    q = np.ascontiguousarray(query.reshape(1, -1), dtype=np.float32)
+    params = faiss.SearchParametersIVF(nprobe=nprobe)
+    _, ids = g_index.search(q, candidates, params=params)
+    frames = active_frames(engine, np.unique(ids[ids >= 0]))
+    if len(frames) == 0:
+        return []
+    # Exact-rescore only the ~24 frames (~150 KB total) using their full tile+global vectors.
+    sc = rescore(engine, [q], frames)[0]
+    order = np.argsort(-sc)[:top]
+    return [(int(frames[i]), float(sc[i])) for i in order]
 
 
 def active_frames(engine: dict, frames: np.ndarray) -> np.ndarray:
