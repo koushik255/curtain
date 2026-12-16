@@ -15,10 +15,11 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-WORK_SIDE = 640           # images are matched at most this large
+WORK_SIDE = 640           # SIFT matching resolution (full accuracy for hard crops)
+ORB_WORK_SIDE = 480       # ORB first-pass resolution (~1.8x fewer pixels, faster decode+ORB)
 RATIO = 0.75              # Lowe's ratio test (SIFT)
 ORB_RATIO = 0.78          # Lowe's ratio test (ORB binary Hamming)
-ORB_FEATURES = 1500       # ~4x faster than SIFT; max false-positive ~8 pts
+ORB_FEATURES = 1000       # fast first-pass binary keypoints; SIFT handles hard crops
 MIN_POINTS = 8            # fewer agreeing points: no box
 VERIFIED_POINTS = 15      # at least this many: treat the match as confirmed
 
@@ -50,10 +51,10 @@ def frame_features(path: Path) -> Features:
 
 
 def orb_features(image: np.ndarray) -> Features:
-    """Fast binary ORB features (~4 ms/frame) for first-pass frame verification."""
+    """Fast binary ORB features (~3 ms/frame) for first-pass frame verification."""
     gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     h, w = gray.shape
-    scale = min(1.0, WORK_SIDE / max(h, w))
+    scale = min(1.0, ORB_WORK_SIDE / max(h, w))
     if scale < 1:
         gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
     keypoints, descriptors = cv2.ORB_create(nfeatures=ORB_FEATURES, fastThreshold=12).detectAndCompute(gray, None)
@@ -64,8 +65,8 @@ def orb_features(image: np.ndarray) -> Features:
     return Features(points, descriptors, (w, h))
 
 
-# ORB descriptors are 32 bytes each (~50 KB/frame vs ~300 KB for SIFT).
-@lru_cache(maxsize=2048)
+# ORB descriptors are 32 bytes each (~32 KB/frame vs ~300 KB for SIFT).
+@lru_cache(maxsize=8192)
 def orb_frame_features(path: Path) -> Features:
     return orb_features(cv2.imread(str(path), cv2.IMREAD_GRAYSCALE))
 
