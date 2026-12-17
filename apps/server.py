@@ -370,6 +370,7 @@ class TrainedSearchEngine:
                             fast_readings,
                             cache=orb_cache,
                             orb=True,
+                            expand_backrefs=bool(self.search_index.get("tile_lz4")),
                         )
                         if shots:
                             ranked = tile_search.by_shot(self.search_index, ranked)
@@ -389,6 +390,7 @@ class TrainedSearchEngine:
                             [(*found[i], alignments[i] if i < len(alignments) else None) for i in order],
                             fast_readings,
                             cache=align_cache,
+                            expand_backrefs=bool(self.search_index.get("tile_lz4")),
                         )
                         if shots:
                             ranked = tile_search.by_shot(self.search_index, ranked)
@@ -439,6 +441,7 @@ class TrainedSearchEngine:
                     [(*found[i], alignments[i] if i < len(alignments) else None) for i in order],
                     readings,
                     cache=align_cache,
+                    expand_backrefs=bool(self.search_index.get("tile_lz4")),
                 )
                 if shots:
                     ranked = tile_search.by_shot(self.search_index, ranked)

@@ -339,6 +339,7 @@ def load(directory: Path = FAISS_DIR, nprobe: int = 64) -> dict:
         "active_movies": np.array([m['movie'] not in excluded for m in movies], dtype=bool),
         "shot": shot_ids(movies),
         "index": index,
+        "tile_lz4": bool(catalog.get("tile_lz4", False)),
         "global_index": global_index,
         "global_backrefs": global_backrefs,
         "names": names,
@@ -559,7 +560,15 @@ def candidate_frames(engine: dict, queries: np.ndarray | list[np.ndarray],
     if neighbour_top <= 0:
         return frames, each.max(axis=0)
     best = np.unique(frames[np.argsort(-each, axis=1)[:, :neighbour_top]])
-    extra = np.setdiff1d(neighbours(engine, best), frames)
+    extra_parts = [neighbours(engine, best)]
+    if engine.get("tile_lz4") and engine.get("global_backrefs") is not None:
+        # Expand LZ4 back-references for the top-scored representatives so
+        # unconfirmed crops can still rank deduplicated frames accurately.
+        top_reps = np.unique(frames[np.argsort(-each, axis=1)[:, :min(20, neighbour_top)]])
+        br_frames = [f for rep in top_reps for f in global_backrefs(engine, int(rep))]
+        if br_frames:
+            extra_parts.append(active_frames(engine, np.array(br_frames, dtype=np.int64)))
+    extra = np.setdiff1d(np.unique(np.concatenate(extra_parts)), frames)
     if len(extra) == 0:
         return frames, each.max(axis=0)
     return (np.concatenate([frames, extra]),
