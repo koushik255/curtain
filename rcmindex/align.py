@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
+import math
 from pathlib import Path
 
 import cv2
@@ -84,9 +85,35 @@ def _align_descriptors(query: Features, frame: Features, norm: int, ratio: float
     matrix, mask = cv2.estimateAffinePartial2D(src, dst, method=cv2.RANSAC, ransacReprojThreshold=tolerance)
     points = int(mask.sum()) if mask is not None else 0
     if matrix is None or points < MIN_POINTS:
-        return points, None
-    return points, [float(matrix[0, 0]), float(matrix[1, 0]), float(matrix[0, 1]),
-                    float(matrix[1, 1]), float(matrix[0, 2]), float(matrix[1, 2])]
+        return 0, None
+    a, c, e = float(matrix[0, 0]), float(matrix[0, 1]), float(matrix[0, 2])
+    b, d, f = float(matrix[1, 0]), float(matrix[1, 1]), float(matrix[1, 2])
+    # Reject degenerate RANSAC transforms: OpenCV's estimateAffinePartial2D can
+    # collapse the entire query to a single point (scale ~ 0) or an upside-down
+    # / off-frame box and still report dozens of bogus "inliers".
+    scale = math.hypot(a, b)
+    rot_deg = abs(math.degrees(math.atan2(b, a)))
+    qw, qh = query.size
+    fw, fh = frame.size
+    size_ratio = scale * max(qw, qh) / max(fw, fh, 1)
+    if not (0.08 <= size_ratio <= 4.0) or rot_deg > 25.0:
+        return 0, None
+    # Verify mapped query box meaningfully overlaps the frame.
+    xs = [a * x + c * y + e for x, y in ((0, 0), (qw, 0), (qw, qh), (0, qh))]
+    ys = [b * x + d * y + f for x, y in ((0, 0), (qw, 0), (qw, qh), (0, qh))]
+    x0, x1 = min(xs), max(xs)
+    y0, y1 = min(ys), max(ys)
+    box_area = (x1 - x0) * (y1 - y0)
+    ix = max(0.0, min(fw, x1) - max(0.0, x0))
+    iy = max(0.0, min(fh, y1) - max(0.0, y0))
+    if box_area <= 1.0 or (ix * iy) / box_area < 0.25:
+        return 0, None
+    # Require inliers to span a real region (not all piled on one corner/dot).
+    inlier_dst = dst[mask.ravel().astype(bool)]
+    span = np.ptp(inlier_dst, axis=0)
+    if float(max(span[0], span[1])) < 0.04 * max(fw, fh):
+        return 0, None
+    return points, [a, b, c, d, e, f]
 
 
 def align(query: Features, frame: Features) -> tuple[int, list[float] | None]:
