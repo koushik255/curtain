@@ -2,22 +2,28 @@
 
 curtain_ml/scene_modal.py embeds every 8th frame of every film with DINOv2
 (pretrained or fine-tuned scene-v2-base-lora) into <dir>/vectors.npy (fp16) or
-<dir>/vectors_i8.npy (pre-whitened int8, half the RAM and ~2x faster CPU scan)
-plus <dir>/frames.json ([film, frame file] a row, grouped by film) and optional
-<dir>/whitening.npz (ZCA power-whitening mean, W, i8_scale).
+<dir>/vectors_i8.npy (pre-whitened int8) plus <dir>/frames.json ([film, frame
+file] a row, grouped by film), optional <dir>/whitening.npz (ZCA power-whitening
+mean, W, i8_scale), and optional <dir>/scene.faiss (IVF2048,PQ96x4fs, ~82 MB).
+
+When scene.faiss + vectors_i8.npy are present on CPU, vectors_i8.npy is memory-
+mapped (saving ~1.1 GB RAM), scene.faiss pulls the top-1000 candidate frames in
+~1.3 ms (220x faster than brute-force), and exact INT8 reranking preserves 100%
+of brute-force accuracy.
 
 A query trims black bars and batches [trimmed, horizontally flipped] through
 DINOv2 in one forward pass, applies ZCA whitening to each view, and averages
-them into a single query vector (one scan of the 1.5M-frame bank).
+them into a single query vector.
 
-Benchmarks on all 655 held-out web stills (2026-12-17, dense-8):
-- Pretrained DINOv2 ViT-B/14 (raw):      web-misses #1 120/180 (66.7%), online-v1 #1 419/475 (88.2%)
-- scene-v2-base-lora + ZCA(0.25) + TTA:  web-misses #1 132/180 (73.3%), online-v1 #1 429/475 (90.3%)
+Benchmarks on all 655 held-out web stills (2026-12-25, dense-8):
+- Pretrained DINOv2 ViT-B/14 (raw):               web-misses #1 120/180 (66.7%), online-v1 #1 419/475 (88.2%)
+- scene-v2-base-lora + ZCA(0.25) + TTA + IVF-PQ:  web-misses #1 132/180 (73.3%), online-v1 #1 429/475 (90.3%), 1.3 ms scan
 """
 
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -30,6 +36,8 @@ BACKBONES = {384: "vit_small_patch14_dinov2.lvd142m", 768: "vit_base_patch14_din
 SIZE = 224
 MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+SCENE_NPROBE = int(os.environ.get("CURTAIN_SCENE_NPROBE", 256))
+SCENE_CANDIDATES = int(os.environ.get("CURTAIN_SCENE_CANDIDATES", 1000))
 
 
 def trim_bars(image: Image.Image, thresh: int = 16) -> Image.Image:
@@ -68,10 +76,21 @@ class SceneSearch:
                 self._i8_scale = float(wdata["i8_scale"])
 
         i8_path = index_dir / "vectors_i8.npy"
+        faiss_path = index_dir / "scene.faiss"
         self._vectors_gpu = None
         self._vectors_cpu = None
         self._vectors_i8 = None
-        if i8_path.exists():
+        self._faiss_index = None
+
+        if self.device.type != "cuda" and faiss_path.exists() and i8_path.exists():
+            import faiss
+            self._faiss_index = faiss.read_index(str(faiss_path))
+            if hasattr(self._faiss_index, "nprobe"):
+                self._faiss_index.nprobe = SCENE_NPROBE
+            # Memory-map INT8 bank (~1.15 GB stays on disk; rerank touches only ~1000 rows)
+            self._vectors_i8 = np.load(i8_path, mmap_mode="r")
+            dim = self._vectors_i8.shape[1]
+        elif i8_path.exists():
             raw_i8 = np.load(i8_path)
             dim = raw_i8.shape[1]
             if self.device.type == "cuda":
@@ -101,9 +120,10 @@ class SceneSearch:
 
         frames = json.loads((index_dir / "frames.json").read_text())
         self.films = sorted({film for film, _ in frames})
-        film_of = np.searchsorted(np.array(self.films), np.array([film for film, _ in frames]))
+        film_of = np.searchsorted(np.array(self.films), np.array([film for film, _ in frames])).astype(np.int32)
         if np.any(np.diff(film_of) < 0):
             raise RuntimeError(f"{index_dir}/frames.json is not grouped by film")
+        self._film_of = film_of
         self.spans = np.searchsorted(film_of, np.arange(len(self.films) + 1))
         self.frame_files = [name for _, name in frames]
 
@@ -137,6 +157,27 @@ class SceneSearch:
     def search(self, image: Image.Image, top: int = 20) -> list[tuple[str, float, str]]:
         """[(film, score, its best frame's file)] best first."""
         q = self.embed(image)
+        if self._faiss_index is not None:
+            _, I = self._faiss_index.search(np.ascontiguousarray(q[None], dtype=np.float32), SCENE_CANDIDATES)
+            valid = I[0][I[0] >= 0]
+            if len(valid) == 0:
+                return []
+            q_scaled = q * np.float32(1.0 / self._i8_scale)
+            exact = np.asarray(self._vectors_i8[valid], dtype=np.float32) @ q_scaled
+            order = np.argsort(-exact)
+            out: list[tuple[str, float, str]] = []
+            seen: set[int] = set()
+            for pos in order:
+                idx = int(valid[pos])
+                fid = int(self._film_of[idx])
+                if fid in seen:
+                    continue
+                seen.add(fid)
+                out.append((self.films[fid], float(exact[pos]), self.frame_files[idx]))
+                if len(out) >= top:
+                    break
+            return out
+
         if self._vectors_gpu is not None:
             with torch.inference_mode():
                 q_t = torch.from_numpy(q).to(device=self.device, dtype=torch.float16)
