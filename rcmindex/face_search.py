@@ -70,8 +70,8 @@ class FaceSearch:
         valid.sort(key=lambda x: -x[0])
         return [emb for _, emb in valid[:FACE_MAX_FACES]]
 
-    def search(self, image: Image.Image) -> dict[str, tuple[float, str]]:
-        """Return {film_name: (weighted_face_bonus, best_frame_file)} for films with >0 match."""
+    def search(self, image: Image.Image) -> dict[str, tuple[float, float, str]]:
+        """Return {film_name: (weighted_face_bonus, max_face_cos_sim, best_frame_file)}."""
         embs = self.detect_embeddings(image)
         if not embs:
             return {}
@@ -95,9 +95,9 @@ class FaceSearch:
                     a, b = int(self._starts[p]), int(self._ends[p])
                     best_frame_idx[fid] = a + int(np.argmax(sims[a:b]))
 
-        out: dict[str, tuple[float, str]] = {}
+        out: dict[str, tuple[float, float, str]] = {}
         for fid in np.flatnonzero(bonus > 0):
             f_i = int(best_frame_idx[fid])
             fn = self._frame_names[f_i] if f_i >= 0 else ""
-            out[self.films[int(fid)]] = (float(bonus[fid]), fn)
+            out[self.films[int(fid)]] = (float(bonus[fid]), float(best_sim[fid]), fn)
         return out

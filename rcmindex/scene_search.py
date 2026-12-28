@@ -84,12 +84,12 @@ class _LightGlueReranker:
     def rerank(
         self,
         image: Image.Image,
-        candidates: list[tuple[str, float, str]],
+        candidates: list[tuple[float, str, float, str]],
         frame_path_fn: Callable[[str, str], Path | None],
         max_cands: int = 8,
         weight: float = 0.005,
         early_inliers: int = 35,
-    ) -> list[tuple[str, float, str]]:
+    ) -> list[tuple[float, str, float, str]]:
         import cv2
 
         head = candidates[:max_cands]
@@ -101,17 +101,17 @@ class _LightGlueReranker:
 
         rescored = []
         hit_early = False
-        for idx, (film, score, fn) in enumerate(head):
+        for rank_sc, film, disp_sc, fn in head:
             if hit_early:
-                rescored.append((score, film, fn))
+                rescored.append((rank_sc, film, disp_sc, fn))
                 continue
             fp = frame_path_fn(film, fn)
             if fp is None or not fp.exists():
-                rescored.append((score, film, fn))
+                rescored.append((rank_sc, film, disp_sc, fn))
                 continue
             bgr = cv2.imread(str(fp))
             if bgr is None:
-                rescored.append((score, film, fn))
+                rescored.append((rank_sc, film, disp_sc, fn))
                 continue
             ct, csz = self._to_tensor(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
             cf = self.disk(ct, 512, pad_if_not_divisible=True)[0]
@@ -125,11 +125,11 @@ class _LightGlueReranker:
                 _, mask = cv2.findFundamentalMat(qk_np[matches[:, 0]], cf.keypoints.numpy()[matches[:, 1]], cv2.FM_RANSAC, 3.0, 0.99)
                 inliers = int(mask.sum()) if mask is not None else 0
             bonus = weight * inliers if inliers >= 8 else 0.0
-            rescored.append((score + bonus, film, fn))
+            rescored.append((rank_sc + bonus, film, disp_sc, fn))
             if inliers >= early_inliers:
                 hit_early = True
         rescored.sort(key=lambda x: -x[0])
-        return [(film, sc, fn) for sc, film, fn in rescored] + tail
+        return rescored + tail
 
 
 class SceneSearch:
@@ -292,33 +292,40 @@ class SceneSearch:
         top: int = 20,
         frame_path_fn: Callable[[str, str], Path | None] | None = None,
     ) -> list[tuple[str, float, str]]:
-        """[(film, score, its best frame's file)] best first."""
+        """[(film, cosine_sim, its best frame's file)] best first (ranked by fused score;
+        keeps real cosine similarity for display, never inflated by additive bonuses)."""
         face_future = self._face_pool.submit(self.face.search, image) if self.face is not None else None
         q = self.embed(image)
         # Pull extra candidate films when face fusion is active so lower-ranked DINOv2 hits fuse cleanly
         scene_map = self._scene_film_scores(q, top_films=max(top, 200 if face_future is not None else top))
         face_map = face_future.result() if face_future is not None else {}
 
+        # Each entry: (rank_score, film, display_cosine_sim, frame_file)
         if not face_map:
-            ranked = sorted(((film, sc, fn) for film, (sc, fn) in scene_map.items()), key=lambda x: -x[1])[:top]
+            ranked = sorted(
+                ((sc, film, sc, fn) for film, (sc, fn) in scene_map.items()),
+                key=lambda x: -x[0],
+            )[:top]
         else:
-            combined: list[tuple[str, float, str]] = []
+            combined: list[tuple[float, str, float, str]] = []
             all_films = set(scene_map) | set(face_map)
             for film in all_films:
                 s_sc, s_fn = scene_map.get(film, (0.0, ""))
-                f_bonus, f_fn = face_map.get(film, (0.0, ""))
+                f_bonus, f_sim, f_fn = face_map.get(film, (0.0, 0.0, ""))
                 frame_file = s_fn or f_fn
                 if frame_file:
-                    combined.append((film, s_sc + f_bonus, frame_file))
-            combined.sort(key=lambda x: -x[1])
+                    disp_sc = s_sc if s_fn else f_sim
+                    combined.append((s_sc + f_bonus, film, disp_sc, frame_file))
+            combined.sort(key=lambda x: -x[0])
             ranked = combined[:top]
 
         # Targeted LightGlue tie-breaker only on ambiguous no-face ties (margin < 0.05)
         if SCENE_LIGHTGLUE and frame_path_fn is not None and len(ranked) >= 2:
-            top1_f_bonus = face_map.get(ranked[0][0], (0.0, ""))[0] if face_map else 0.0
-            margin = ranked[0][1] - ranked[1][1]
+            top1_f_bonus = face_map.get(ranked[0][1], (0.0, 0.0, ""))[0] if face_map else 0.0
+            margin = ranked[0][0] - ranked[1][0]
             if top1_f_bonus < 0.08 and margin < 0.05:
                 if self._lightglue is None:
                     self._lightglue = _LightGlueReranker()
                 ranked = self._lightglue.rerank(image, ranked, frame_path_fn)
-        return ranked
+        self.last_top_rank_score = ranked[0][0] if ranked else 0.0
+        return [(film, disp_sc, fn) for _, film, disp_sc, fn in ranked]

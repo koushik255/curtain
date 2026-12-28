@@ -633,7 +633,7 @@ class TrainedSearchEngine:
                 out.append((index, score, None, "scene"))
                 shown.add(canonical(film))
 
-        top_scene_score = scenes[0][1] if scenes else 0.0
+        top_scene_score = getattr(self.scene, "last_top_rank_score", scenes[0][1] if scenes else 0.0)
         strong = [
             e for e in ranked
             if e[1] >= 0.80
