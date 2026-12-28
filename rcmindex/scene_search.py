@@ -328,4 +328,7 @@ class SceneSearch:
                     self._lightglue = _LightGlueReranker()
                 ranked = self._lightglue.rerank(image, ranked, frame_path_fn)
         self.last_top_rank_score = ranked[0][0] if ranked else 0.0
+        self.last_top_margin = (ranked[0][0] - ranked[1][0]) if len(ranked) >= 2 else self.last_top_rank_score
+        # Calibrated on 655 held-out web stills: 541/544 (99.4% precision)
+        self.last_movie_confident = bool(self.last_top_rank_score >= 0.65 and self.last_top_margin >= 0.10)
         return [(film, disp_sc, fn) for _, film, disp_sc, fn in ranked]

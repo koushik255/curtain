@@ -7,12 +7,12 @@
     <link rel="stylesheet" href="/static/site.css" />
     <style>
       .movies-menu { display: inline-block; position: relative; vertical-align: top; }
-      .movies-menu summary { cursor: pointer; color: var(--accent); list-style: none; }
-      .movies-menu summary::-webkit-details-marker { display: none; }
-      .movies-menu summary::after { content: " ▾"; font-size: 11px; }
-      .movies-panel { position: absolute; top: calc(100% + 6px); left: 0; z-index: 2;
-        background: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 12px;
-        width: min(380px, 80vw); box-shadow: 0 6px 24px #0001; font-size: 14px; }
+      .movies-menu > a::after { content: " ▾"; font-size: 11px; }
+      .movies-panel { display: none; position: absolute; top: 100%; left: 0; z-index: 2;
+        padding-top: 6px; width: min(380px, 80vw); font-size: 14px; }
+      .movies-menu.open .movies-panel { display: block; }
+      .movies-panel-inner { background: #fff; border: 1px solid var(--line); border-radius: 8px;
+        padding: 12px; box-shadow: 0 6px 24px #0001; }
       .lede { max-width: 70ch; margin: 0; }
       /* Drop zone: a dashed box that darkens while a file is dragged over it. */
       #drop-zone { display: block; border: 1.5px dashed #c4c4ca; border-radius: 10px;
@@ -26,6 +26,7 @@
       #shots-toggle { display: inline-flex; gap: 6px; align-items: center; font-size: 14px; cursor: pointer; }
       #tracker { font-size: 14px; }
       #weak-note { background: #fff7e6; border: 1px solid #f3d9a4; border-radius: 6px; padding: 8px 12px; }
+      #movie-note { background: #edf9f2; border: 1px solid #b7e4c7; border-radius: 6px; padding: 8px 12px; }
       #movies-list { max-height: 55vh; overflow-y: auto; margin: 0; padding-left: 22px; }
       #movies-list li { margin-bottom: 8px; }
       /* Match stage: the upload glides onto its spot in the matched frame. */
@@ -51,9 +52,11 @@
       .stage-controls label { display: inline-flex; gap: 8px; align-items: center; }
       /* Results stacked vertically: thumbnail with its details beside it. */
       #results { display: flex; flex-direction: column; gap: 10px; max-width: 560px; }
-      #results figure { margin: 0; display: flex; gap: 12px; align-items: flex-start; cursor: pointer; }
+      #results figure { margin: 0 -8px; padding: 6px 8px; border-radius: 8px; display: flex; gap: 12px; align-items: flex-start; cursor: pointer; }
       #results figure img { flex: none; width: 200px; border-radius: 4px; }
-      #results figure[aria-current="true"] img { outline: 3px solid #2fbf71; }
+      #results figure[aria-current="true"] { background: var(--surface); }
+      #results figure.movie-confident { border-left: 3px solid var(--good); background: #f4fbf7; }
+      .movie-badge { display: inline-block; background: #dff4e7; color: #166534; font-weight: 600; font-size: 12px; padding: 1px 6px; border-radius: 4px; margin-left: 4px; }
       #results figcaption { font-size: 14px; color: var(--text); }
       #results figure:hover img { opacity: 0.85; }
       #results figure.more img { width: 120px; }  /* past the first 5 */
@@ -65,15 +68,18 @@
         <h1><a href="/">Curtain Lab</a></h1>
         <p class="lede">Upload a screenshot or a crop of one. Our RepVGG-A0 model compares it with 49 overlapping tiles of every indexed frame, then feature matching finds exactly where it sits in the best candidates.</p>
         <nav class="nav">
-        <details class="movies-menu" id="movies-menu">
-          <summary id="movies-label">Movies</summary>
-          <div class="movies-panel"><p id="movies-description">Loading indexed movies…</p>
-            <ul id="movies-list"></ul>
+        <div class="movies-menu" id="movies-menu">
+          <a href="/movies" id="movies-label">Movies</a>
+          <div class="movies-panel">
+            <div class="movies-panel-inner">
+              <p id="movies-description">Loading indexed movies…</p>
+              <ul id="movies-list"></ul>
+            </div>
           </div>
-        </details>
+        </div>
         <a href="/gallery">Test images</a>
         <a href="/benchmarks">Benchmarks</a>
-        <a href="/movies">Training history</a>
+        <a href="/training-history">Training history</a>
         </nav>
         <p class="muted small" style="margin-top: 10px; max-width: 80ch">Movie labels describe the active model: training movies helped it learn; validation movies
           helped select checkpoints. Unseen movies were in neither list. A training label does not
@@ -102,6 +108,7 @@
 
       <section id="results-area" hidden>
         <h2 id="results-heading">Closest matches</h2>
+        <p id="movie-note" hidden></p>
         <p id="weak-note" hidden><strong>Low confidence:</strong> the top match could not be confirmed by feature matching and its similarity is under 0.70, so it may be from a different movie.</p>
         <p class="muted small">All matches, best first. Click one to see where your screenshot sits. Similarity is cosine similarity, not probability.</p>
         <div id="results" aria-live="polite"></div>
@@ -149,25 +156,25 @@
       const moviesMenu = document.querySelector("#movies-menu");
       const moviesLabel = document.querySelector("#movies-label");
       moviesMenu.addEventListener("pointerenter", event => {
-        if (event.pointerType === "mouse") moviesMenu.open = true;
+        if (event.pointerType === "mouse") moviesMenu.classList.add("open");
       });
       moviesMenu.addEventListener("pointerleave", () => {
-        if (!moviesMenu.contains(document.activeElement)) moviesMenu.open = false;
+        if (!moviesMenu.contains(document.activeElement)) moviesMenu.classList.remove("open");
       });
       moviesLabel.addEventListener("focus", () => {
-        if (moviesLabel.matches(":focus-visible")) moviesMenu.open = true;
+        if (moviesLabel.matches(":focus-visible")) moviesMenu.classList.add("open");
       });
       moviesMenu.addEventListener("focusout", event => {
-        if (!moviesMenu.contains(event.relatedTarget)) moviesMenu.open = false;
+        if (!moviesMenu.contains(event.relatedTarget)) moviesMenu.classList.remove("open");
       });
       moviesMenu.addEventListener("keydown", event => {
         if (event.key === "Escape") {
           moviesLabel.focus();
-          moviesMenu.open = false;
+          moviesMenu.classList.remove("open");
         }
       });
       document.addEventListener("click", event => {
-        if (!moviesMenu.contains(event.target)) moviesMenu.open = false;
+        if (!moviesMenu.contains(event.target)) moviesMenu.classList.remove("open");
       });
       fetch("/api/movies").then(response => {
         if (!response.ok) throw new Error("Movie list unavailable");
@@ -178,8 +185,13 @@
           acc[movie.training_status] = (acc[movie.training_status] || 0) + 1;
           return acc;
         }, {});
-        document.querySelector("#movies-description").textContent =
-          `Searchable now: ${counts.training || 0} training · ${counts.validation || 0} validation · ${counts.unseen || 0} unseen · ${counts.unknown || 0} unknown. Choose a movie for test images.`;
+        const desc = document.querySelector("#movies-description");
+        desc.textContent =
+          `Searchable now: ${counts.training || 0} training · ${counts.validation || 0} validation · ${counts.unseen || 0} unseen · ${counts.unknown || 0} unknown. `;
+        const allLink = document.createElement("a");
+        allLink.href = "/movies";
+        allLink.textContent = "Browse full list →";
+        desc.append(allLink);
         const list = document.querySelector("#movies-list");
         for (const movie of data.movies) {
           const item = document.createElement("li");
@@ -402,9 +414,21 @@
           document.querySelector("#results-heading").textContent =
             event.results.some(match => match.shot_frames) ? "Closest shots" : "Closest matches";
           renderResults(event.results);
+          const movieNote = document.querySelector("#movie-note");
+          if (event.movie_confident && event.result) {
+            const label = `${event.result.title}${event.result.year ? ` (${event.result.year})` : ""}`;
+            movieNote.innerHTML = "";
+            const strong = document.createElement("strong");
+            strong.textContent = "Likely movie match:";
+            movieNote.append(strong, ` high confidence this is ${label}, though this exact moment isn’t in our footage — showing the closest scene we have.`);
+            movieNote.hidden = false;
+          } else {
+            movieNote.hidden = true;
+          }
           document.querySelector("#weak-note").hidden = !event.weak;
           status.textContent = event.results.length
-            ? (event.weak ? "Found possible matches (low confidence)." : "Found the closest frames.")
+            ? (event.movie_confident ? "Found the movie (closest scene)."
+               : event.weak ? "Found possible matches (low confidence)." : "Found the closest frames.")
             : "No match found.";
           timings.textContent = `${Math.round(performance.now() - browserStarted)} ms total · ${Math.round(event.timings.decode_ms)} ms decode · ${Math.round(event.timings.embedding_ms)} ms embedding · ${Math.round(event.timings.comparison_ms)} ms search · ${Math.round(event.timings.alignment_ms)} ms alignment`;
         }
@@ -477,7 +501,8 @@
         results.replaceChildren();
         matches.forEach((match, rank) => {
           const card = document.createElement("figure");
-          if (rank >= 5) card.className = "more";
+          if (rank >= 5) card.classList.add("more");
+          if (match.movie_confident) card.classList.add("movie-confident");
           card.tabIndex = 0;
           const image = document.createElement("img");
           image.src = match.thumbnail;
@@ -487,8 +512,16 @@
           caption.textContent = `${rank + 1}. ${match.title} (${match.year}) · ${match.training_label}${shotText(match)} · ${clock(match.timestamp_seconds)} · frame ${match.frame_number} · similarity ${match.score.toFixed(3)}`
             + (match.confirmed ? ` · ✓ ${match.points} matching points` : "")
             + (match.match === "scene" ? " · same scene" : "");
+          if (match.movie_confident) {
+            const badge = document.createElement("span");
+            badge.className = "movie-badge";
+            badge.textContent = "likely movie";
+            caption.append(badge);
+          }
           const link = document.createElement("a");
           link.href = match.full_image;
+          link.target = "_blank";
+          link.rel = "noopener";
           link.textContent = "full size";
           link.addEventListener("click", event => event.stopPropagation());
           caption.append(" · ", link);

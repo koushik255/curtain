@@ -244,7 +244,7 @@ class TrainedSearchEngine:
     def public_result(self, index: int, score: float,
                       alignment: tuple[int, list[float] | None, tuple[int, int]] | None = None,
                       query_size: tuple[int, int] | None = None, shots: bool = False,
-                      scene: bool = False) -> dict:
+                      scene: bool = False, movie_confident: bool = False) -> dict:
         # Convert an internal matrix row into the JSON shown by the web UI.
         record = dict(self.records[index])
         if alignment:
@@ -266,6 +266,8 @@ class TrainedSearchEngine:
                       full_image=url_for("frame_image", index=index))
         if scene:  # a frame of the same scene, not this exact moment
             record["match"] = "scene"
+        if movie_confident:
+            record["movie_confident"] = True
         if shots:
             first, last = tile_search.shot_span(self.search_index, index)
             record.update(shot_start_seconds=self.records[first]["timestamp_seconds"],
@@ -467,13 +469,20 @@ class TrainedSearchEngine:
                 "retrieval_ms": search_s * 1000,
                 "frames_per_second": len(self.records) / max(search_s, 1e-6),
             }
-            results = [self.public_result(*entry[:3], image.size, shots=shots, scene=len(entry) > 3) for entry in ranked]
+            results = [
+                self.public_result(*entry[:3], image.size, shots=shots,
+                                   scene=len(entry) > 3,
+                                   movie_confident=len(entry) > 4 and bool(entry[4]))
+                for entry in ranked
+            ]
             top = results[0] if results else None
+            movie_conf = bool(top and top.get("movie_confident"))
             yield {
                 "type": "result",
                 "result": top,
                 "results": results,
-                "weak": not top or (not top.get("confirmed") and top["score"] < WEAK_SCORE),
+                "movie_confident": movie_conf,
+                "weak": not top or (not top.get("confirmed") and not movie_conf and top["score"] < WEAK_SCORE),
                 "timings": {
                     "decode_ms": (decoded - started) * 1000,
                     "embedding_ms": embed_s * 1000,
@@ -506,14 +515,21 @@ class TrainedSearchEngine:
             "retrieval_ms": (searched - embedded) * 1000,
             "frames_per_second": len(self.records) / (searched - embedded),
         }
-        results = [self.public_result(*entry[:3], image.size, shots=shots, scene=len(entry) > 3) for entry in ranked]
+        results = [
+            self.public_result(*entry[:3], image.size, shots=shots,
+                               scene=len(entry) > 3,
+                               movie_confident=len(entry) > 4 and bool(entry[4]))
+            for entry in ranked
+        ]
         top = results[0] if results else None
+        movie_conf = bool(top and top.get("movie_confident"))
         yield {
             "type": "result",
             "result": top,
             "results": results,
-            # Confirmed by alignment, or a high similarity score.
-            "weak": not top or (not top.get("confirmed") and top["score"] < WEAK_SCORE),
+            "movie_confident": movie_conf,
+            # Confirmed by alignment, confident movie match, or a high similarity score.
+            "weak": not top or (not top.get("confirmed") and not movie_conf and top["score"] < WEAK_SCORE),
             "timings": {
                 "decode_ms": (decoded - started) * 1000,
                 "embedding_ms": (embedded - decoded) * 1000,
@@ -625,15 +641,16 @@ class TrainedSearchEngine:
         ]
         out, shown = [], set()
 
-        def add_scene(film: str, score: float, frame_file: str) -> None:
+        def add_scene(film: str, score: float, frame_file: str, confident: bool = False) -> None:
             if canonical(film) in shown:
                 return
             index = self.frame_index(f"{self.film_source[film]}/{Path(frame_file).stem}.jpg")
             if index is not None:
-                out.append((index, score, None, "scene"))
+                out.append((index, score, None, "scene", confident))
                 shown.add(canonical(film))
 
         top_scene_score = getattr(self.scene, "last_top_rank_score", scenes[0][1] if scenes else 0.0)
+        scene_movie_conf = bool(getattr(self.scene, "last_movie_confident", False))
         strong = [
             e for e in ranked
             if e[1] >= 0.80
@@ -643,8 +660,8 @@ class TrainedSearchEngine:
         for e in strong:
             out.append(e)
             shown.add(canonical(self.records[e[0]]["movie"]))
-        for s in scenes:
-            add_scene(*s)
+        for idx_s, s in enumerate(scenes):
+            add_scene(*s, confident=(idx_s == 0 and not strong and scene_movie_conf))
         return out + [e for e in ranked if e not in strong and canonical(self.records[e[0]]["movie"]) not in shown]
 
     def locate(self, query: align.Features, index: int) -> tuple:
