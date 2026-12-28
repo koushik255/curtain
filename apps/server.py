@@ -82,6 +82,7 @@ _NORM_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1
 # CURTAIN_SCENE_MODEL is "pretrained" or a scene.pt checkpoint.
 SCENE_INDEX = os.environ.get("CURTAIN_SCENE_INDEX")
 SCENE_MODEL = os.environ.get("CURTAIN_SCENE_MODEL", "pretrained")
+FACE_INDEX = os.environ.get("CURTAIN_FACE_INDEX")
 WEAK_POINTS = 30  # with_scenes: a confirmed match under this may be a shared set
 # Search by shot (the page's toggle): the best SHOT_FRAMES frames, one per
 # shot (rcmindex.shots), so the results are ALIGN_CANDIDATES different shots
@@ -96,8 +97,10 @@ BACKBONE_LABELS = {
 }
 align_pool = ThreadPoolExecutor(os.cpu_count() or 8)
 search_lock = threading.Lock()
-BENCHMARK_SUITE = LOCAL_ROOT / "benchmarks/validation-v1"
-BENCHMARK_RESULTS = LOCAL_ROOT / "benchmarks/results"
+BENCHMARK_ROOT = LOCAL_ROOT / "benchmarks"
+BENCHMARK_SUITE = BENCHMARK_ROOT / "validation-v1"
+BENCHMARK_RESULTS = BENCHMARK_ROOT / "results"
+BENCHMARK_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
 
 
 class FrameRecords(Sequence):
@@ -229,7 +232,11 @@ class TrainedSearchEngine:
         self.scene = None
         if SCENE_INDEX:
             from rcmindex.scene_search import SceneSearch
-            self.scene = SceneSearch(Path(SCENE_INDEX), SCENE_MODEL)
+            self.scene = SceneSearch(
+                Path(SCENE_INDEX),
+                SCENE_MODEL,
+                face_index=Path(FACE_INDEX) if FACE_INDEX else None,
+            )
             # Scene films by folder name, searchable sources only (not excluded_sources.json).
             self.film_source = {entry["movie"].split("/", 1)[1]: entry["movie"] for entry, active in
                                 zip(self.search_index["movies"], self.search_index["active_movies"]) if active}
@@ -605,7 +612,17 @@ class TrainedSearchEngine:
         confirmed = [e for e in ranked if e[2] and e[2][0] >= align.VERIFIED_POINTS]
         if confirmed:
             return ranked
-        scenes = [s for s in self.scene.search(image, top=RESULTS + 5) if s[0] in self.film_source]
+        def scene_frame_path(film: str, frame_file: str) -> Path | None:
+            src = self.film_source.get(film)
+            if not src:
+                return None
+            p = SMALL_FRAMES / src / frame_file
+            return p if p.exists() else None
+
+        scenes = [
+            s for s in self.scene.search(image, top=RESULTS + 5, frame_path_fn=scene_frame_path)
+            if s[0] in self.film_source
+        ]
         out, shown = [], set()
 
         def add_scene(film: str, score: float, frame_file: str) -> None:
@@ -616,7 +633,13 @@ class TrainedSearchEngine:
                 out.append((index, score, None, "scene"))
                 shown.add(canonical(film))
 
-        strong = [e for e in ranked if e[1] >= WEAK_SCORE]
+        top_scene_score = scenes[0][1] if scenes else 0.0
+        strong = [
+            e for e in ranked
+            if e[1] >= 0.80
+            or (e[1] >= WEAK_SCORE and e[2] and e[2][0] >= 6)
+            or (e[1] >= WEAK_SCORE and top_scene_score < 0.55)
+        ]
         for e in strong:
             out.append(e)
             shown.add(canonical(self.records[e[0]]["movie"]))
@@ -796,8 +819,8 @@ def page(title: str, body: str, main_class: str = "") -> Response:
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
         f'<title>{html.escape(title)}</title><link rel="stylesheet" href="/static/site.css"></head>'
         f'<body><main class="page {main_class}"><header class="site-head"><p class="brand"><a href="/">Curtain Lab</a></p>'
-        '<nav class="nav"><a href="/">Search</a><a href="/gallery">Test images</a>'
-        '<a href="/benchmarks">Benchmarks</a><a href="/movies">Training history</a></nav></header>'
+        '<nav class="nav"><a href="/">Search</a><a href="/movies">Movies</a><a href="/gallery">Test images</a>'
+        '<a href="/benchmarks">Benchmarks</a><a href="/training-history">Training history</a></nav></header>'
         f'<h1>{html.escape(title)}</h1>{body}</main></body></html>',
         mimetype="text/html",
     )
@@ -825,7 +848,100 @@ def movies():
                            for m in engine.movies])
 
 
-@app.get('/movies')
+@app.get("/movies")
+def movies_page():
+    # Render a browsable list of all searchable movies.
+    sorted_movies = sorted(engine.movies, key=lambda m: (m["title"].casefold(), m["year"] or 0))
+    status_options = '<option value="all">All statuses</option>' + "".join(
+        f'<option value="{html.escape(status, quote=True)}">{html.escape(label)}</option>'
+        for status, label in LABELS.items()
+        if any(m["training_status"] == status for m in sorted_movies)
+    )
+    rows = []
+    for m in sorted_movies:
+        year = str(m["year"]) if m["year"] is not None else "—"
+        year_val = str(m["year"] or 0)
+        gallery_href = url_for("gallery", movie=m["id"])
+        search_text = f"{m['title']} {m['year'] or ''} {m['training_label']}".casefold()
+        rows.append(
+            f'<tr data-title="{html.escape(m["title"].casefold(), quote=True)}" '
+            f'data-year="{year_val}" data-frames="{m["frames"]}" '
+            f'data-status="{html.escape(m["training_status"], quote=True)}" '
+            f'data-search="{html.escape(search_text, quote=True)}">'
+            f'<td><a href="{gallery_href}">{html.escape(m["title"])}</a></td>'
+            f'<td>{html.escape(year)}</td>'
+            f'<td>{m["frames"]:,}</td>'
+            f'<td>{html.escape(m["training_label"])}</td>'
+            f'</tr>'
+        )
+    controls = (
+        '<div class="movies-controls">'
+        '<input id="movie-filter" type="search" placeholder="Filter movies by title or year…" aria-label="Filter movies">'
+        f'<select id="movie-status" aria-label="Filter by training status">{status_options}</select>'
+        '<select id="movie-sort" aria-label="Sort movies">'
+        '<option value="title-asc">Title (A–Z)</option>'
+        '<option value="title-desc">Title (Z–A)</option>'
+        '<option value="year-desc">Year (newest)</option>'
+        '<option value="year-asc">Year (oldest)</option>'
+        '<option value="frames-desc">Most frames</option>'
+        '</select>'
+        '</div>'
+    )
+    script = """
+<script>
+(() => {
+  const filter = document.querySelector("#movie-filter");
+  const status = document.querySelector("#movie-status");
+  const sort = document.querySelector("#movie-sort");
+  const tbody = document.querySelector("#movies-tbody");
+  const count = document.querySelector("#movies-count");
+  const empty = document.querySelector("#movies-empty");
+  const rows = [...tbody.querySelectorAll("tr")];
+  const total = rows.length;
+  function update() {
+    const q = filter.value.trim().toLowerCase();
+    const st = status.value;
+    const mode = sort.value;
+    const visible = rows.filter(r => {
+      const okStatus = st === "all" || r.dataset.status === st;
+      const okQuery = !q || r.dataset.search.includes(q);
+      r.hidden = !(okStatus && okQuery);
+      return !r.hidden;
+    });
+    visible.sort((a, b) => {
+      if (mode === "title-asc") return a.dataset.title.localeCompare(b.dataset.title);
+      if (mode === "title-desc") return b.dataset.title.localeCompare(a.dataset.title);
+      if (mode === "year-desc") return (Number(b.dataset.year) - Number(a.dataset.year)) || a.dataset.title.localeCompare(b.dataset.title);
+      if (mode === "year-asc") return (Number(a.dataset.year) - Number(b.dataset.year)) || a.dataset.title.localeCompare(b.dataset.title);
+      if (mode === "frames-desc") return (Number(b.dataset.frames) - Number(a.dataset.frames)) || a.dataset.title.localeCompare(b.dataset.title);
+      return 0;
+    });
+    for (const r of visible) tbody.append(r);
+    count.textContent = visible.length === total
+      ? `${total.toLocaleString()} searchable movies`
+      : `Showing ${visible.length.toLocaleString()} of ${total.toLocaleString()} searchable movies`;
+    empty.hidden = visible.length > 0;
+  }
+  filter.addEventListener("input", update);
+  status.addEventListener("change", update);
+  sort.addEventListener("change", update);
+})();
+</script>
+"""
+    return page(
+        f"Movies ({len(sorted_movies)})",
+        f'<p class="muted"><span id="movies-count">{len(sorted_movies):,} searchable movies</span> · '
+        f'{engine.searchable_frames:,} indexed frames. Click any movie to view sample frames, '
+        'or see <a href="/training-history">training history</a> for split details.</p>'
+        f'{controls}'
+        '<table class="movies-table"><thead><tr><th>Title</th><th>Year</th><th>Frames</th><th>Status</th></tr></thead>'
+        f'<tbody id="movies-tbody">{"".join(rows)}</tbody></table>'
+        '<p id="movies-empty" class="muted" hidden>No movies match that filter.</p>'
+        + script,
+    )
+
+
+@app.get('/training-history')
 def movie_catalog():
     # Render the training/validation/unseen movie catalog as HTML.
     sections = []
@@ -956,56 +1072,204 @@ def gallery():
                     indices.append(start + position)
                     break
                 position -= length
-    figures = "".join(
-        f'<figure><a href="{url_for("frame_image", index=int(index))}">'
-        f'<img src="{url_for("frame_image", index=int(index))}" loading="lazy" width="320" '
-        f'alt="{html.escape(engine.movie_lookup[engine.records[index]["movie"]]["title"], quote=True)} '
-        f'frame {engine.records[index]["frame_number"]}"></a>'
-        f'<figcaption>{html.escape(engine.movie_lookup[engine.records[index]["movie"]]["title"])} '
-        f'[{html.escape(engine.movie_lookup[engine.records[index]["movie"]]["training_label"])}] '
-        f'— {html.escape(engine.records[index]["filename"])}</figcaption></figure>'
-        for index in indices
+    def _fmt_clock(seconds: object) -> str:
+        if not isinstance(seconds, (int, float)) or math.isnan(seconds):
+            return ""
+        value = round(seconds)
+        return f"{value // 3600:02d}:{(value % 3600) // 60:02d}:{value % 60:02d}"
+
+    figure_parts = []
+    for index in indices:
+        idx = int(index)
+        rec = engine.records[idx]
+        movie = engine.movie_lookup[rec["movie"]]
+        title_text = movie["title"]
+        year_text = str(movie["year"]) if movie["year"] is not None else ""
+        status_text = movie["training_label"]
+        time_text = _fmt_clock(rec["timestamp_seconds"])
+        full_url = url_for("frame_image", index=idx)
+        thumb_url = url_for("frame_image", index=idx, w=320)
+        movie_url = url_for("gallery", movie=movie["id"])
+        figure_parts.append(
+            f'<figure tabindex="0" role="button" '
+            f'data-full="{html.escape(full_url, quote=True)}" '
+            f'data-title="{html.escape(title_text, quote=True)}" '
+            f'data-year="{html.escape(year_text, quote=True)}" '
+            f'data-status="{html.escape(status_text, quote=True)}" '
+            f'data-frame="{rec["frame_number"]}" '
+            f'data-file="{html.escape(rec["filename"], quote=True)}" '
+            f'data-time="{html.escape(time_text, quote=True)}" '
+            f'data-movie-url="{html.escape(movie_url, quote=True)}">'
+            f'<img src="{thumb_url}" loading="lazy" width="320" '
+            f'alt="{html.escape(title_text, quote=True)} frame {rec["frame_number"]}">'
+            f'<figcaption>{html.escape(title_text)} '
+            f'[{html.escape(status_text)}] '
+            f'— {html.escape(rec["filename"])}</figcaption></figure>'
+        )
+    figures = "".join(figure_parts)
+    is_single_movie = "true" if selected else "false"
+    viewer_script = f"""
+<script>
+(() => {{
+  const grid = document.querySelector("#gallery-grid");
+  const preview = document.querySelector("#gallery-preview");
+  const previewImg = document.querySelector("#gallery-preview-img");
+  const previewCaption = document.querySelector("#gallery-preview-caption");
+  const prevBtn = document.querySelector("#gallery-prev");
+  const nextBtn = document.querySelector("#gallery-next");
+  const openFull = document.querySelector("#gallery-open-full");
+  const moreMovie = document.querySelector("#gallery-more-movie");
+  const singleMovie = {is_single_movie};
+  const cards = [...grid.querySelectorAll("figure")];
+  if (!cards.length) return;
+  let current = -1;
+
+  function select(idx, scrollCard = false) {{
+    if (idx < 0 || idx >= cards.length) return;
+    if (current >= 0) cards[current].removeAttribute("aria-current");
+    current = idx;
+    const card = cards[idx];
+    card.setAttribute("aria-current", "true");
+    if (scrollCard) card.scrollIntoView({{ block: "nearest" }});
+    const d = card.dataset;
+    previewImg.src = d.full;
+    previewImg.alt = `${{d.title}} frame ${{d.frame}}`;
+    const parts = [
+      d.year ? `${{d.title}} (${{d.year}})` : d.title,
+      d.status,
+      d.time || null,
+      `frame ${{d.frame}}`,
+      d.file,
+      `${{idx + 1}} / ${{cards.length}}`,
+    ].filter(Boolean);
+    previewCaption.textContent = parts.join(" · ");
+    openFull.href = d.full;
+    if (!singleMovie) {{
+      moreMovie.href = d.movieUrl;
+      moreMovie.textContent = `More from ${{d.title}}`;
+      moreMovie.hidden = false;
+    }}
+    prevBtn.disabled = idx === 0;
+    nextBtn.disabled = idx === cards.length - 1;
+    preview.hidden = false;
+  }}
+
+  cards.forEach((card, idx) => {{
+    card.addEventListener("click", () => select(idx));
+    card.addEventListener("keydown", event => {{
+      if (event.key === "Enter" || event.key === " ") {{
+        event.preventDefault();
+        select(idx);
+      }}
+    }});
+  }});
+  prevBtn.addEventListener("click", () => select(current - 1, true));
+  nextBtn.addEventListener("click", () => select(current + 1, true));
+  document.addEventListener("keydown", event => {{
+    const tag = document.activeElement && document.activeElement.tagName;
+    if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+    if (event.key === "ArrowLeft" && current > 0) {{
+      event.preventDefault();
+      select(current - 1, true);
+    }} else if (event.key === "ArrowRight" && current < cards.length - 1) {{
+      event.preventDefault();
+      select(current + 1, true);
+    }}
+  }});
+
+  select(0);
+}})();
+</script>
+"""
+    preview_pane = (
+        '<aside class="gallery-preview" id="gallery-preview" hidden>'
+        '<div class="gallery-stage"><img id="gallery-preview-img" alt="Selected frame"></div>'
+        '<p id="gallery-preview-caption"></p>'
+        '<div class="gallery-preview-actions">'
+        '<button type="button" id="gallery-prev">← Previous</button>'
+        '<button type="button" id="gallery-next">Next →</button>'
+        '<a id="gallery-open-full" href="#" target="_blank" rel="noopener">Open full size ↗</a>'
+        '<a id="gallery-more-movie" href="#" hidden>More from this movie</a>'
+        '</div>'
+        '</aside>'
+    )
+    body_grid = (
+        '<p>No images in this group.</p>'
+        if not indices
+        else f'<div class="gallery-layout"><div class="gallery-grid" id="gallery-grid">{figures}</div>{preview_pane}</div>{viewer_script}'
     )
     return page(
         "Test gallery",
         f'<p class="muted">{html.escape(EXPLANATION)}</p>'
-        "<p>Examples from the indexed movies. Save or copy an image to test it on the search page.</p>"
+        "<p>Examples from the indexed movies. Click any image to preview it on the right, or save/copy it to test on the search page.</p>"
         f'{filters}<p class="muted small">{len(movie_list)} movies · {len(indices)} sample images</p>'
-        + ('<p>No images in this group.</p>' if not indices else '') +
-        f'<div class="grid">{figures}</div>',
+        + body_grid,
         "gallery",
     )
 
 
+def _load_benchmark_runs() -> list[tuple[Path, dict, Path]]:
+    # Return valid validation-suite runs sorted oldest -> newest: (json_path, report, suite_dir).
+    bench_root = BENCHMARK_ROOT.resolve()
+    valid: list[tuple[Path, dict, Path]] = []
+    for path in sorted(BENCHMARK_RESULTS.glob("*.json")):
+        try:
+            report = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(report, dict):
+            continue
+        suite_str = report.get("suite")
+        systems = report.get("systems")
+        if not isinstance(suite_str, str) or not isinstance(systems, dict) or not systems:
+            continue
+        if not all(isinstance(s, dict) and isinstance(s.get("rows"), list) and s["rows"] and "label" in s
+                   for s in systems.values()):
+            continue
+        suite_dir = Path(suite_str).resolve()
+        if suite_dir.parent != bench_root or not (suite_dir / "manifest.json").is_file():
+            continue
+        valid.append((path, report, suite_dir))
+    return valid
+
+
 @app.get("/benchmarks")
 def benchmarks():
-    # Render the latest validation-suite run: totals per query type, then every
-    # query image beside each system's top match.
-    runs = sorted(BENCHMARK_RESULTS.glob("*.json"))
+    # Render a validation-suite run: totals per query type, then every query
+    # image beside each system's top match.
+    runs = _load_benchmark_runs()
     if not runs:
         return page("Benchmarks", "<p>No benchmark runs yet.</p>")
-    report = json.loads(runs[-1].read_text())
-    manifest = json.loads((BENCHMARK_SUITE / "manifest.json").read_text())
+    selected_run = request.args.get("run")
+    chosen = next((item for item in runs if item[0].stem == selected_run), None) if selected_run else None
+    if chosen is None:
+        # Prefer the latest validation-v1 run; fall back to the latest valid run.
+        chosen = next((item for item in reversed(runs) if item[2] == BENCHMARK_SUITE.resolve()), runs[-1])
+    run_path, report, suite_dir = chosen
+    manifest = json.loads((suite_dir / "manifest.json").read_text())
     targets = {q["image"]: q["target"] for q in manifest["queries"]}
     systems = report["systems"]
     keys = list(systems)
+    rows_by_image = {k: {r["image"]: r for r in systems[k]["rows"]} for k in keys}
     types = list(dict.fromkeys(row["type"] for row in systems[keys[0]]["rows"]))
     marks = [("exact", "✓ exact frame"), ("moment", "≈ same moment (±1 s)"),
              ("movie", "~ right movie only"), (None, "✗ wrong movie")]
 
     def verdict(row: dict) -> str:
-        return next(label for key, label in marks if key is None or row[key])
+        return next(label for key, label in marks if key is None or row.get(key))
 
     def frame_figure(name: str, caption: str, query: Path | None = None, matrix: list[float] | None = None) -> str:
         index = engine.frame_index(name)
-        movie = name.split("/")[1].replace("_", " ")
-        frame = name.rsplit("_", 1)[-1].removesuffix(".jpg").lstrip("0")
+        parts = name.split("/")
+        movie = (parts[1] if len(parts) > 1 else name).replace("_", " ")
+        frame = Path(name).stem.rsplit("_", 1)[-1].lstrip("0") or "0"
         if index is None:
             return f"<figure><p>(frame not in the index)</p><figcaption>{html.escape(caption)}</figcaption></figure>"
         box = ""
-        if matrix and query is not None and engine.frame_path(index) is not None:
+        frame_file = engine.frame_path(index)
+        if matrix and query is not None and query.is_file() and frame_file is not None:
             # Outline where the query sits: its corners mapped into frame pixels.
-            fw, fh = image_size(engine.frame_path(index))
+            fw, fh = image_size(frame_file)
             qw, qh = image_size(query)
             a, b, c, d, e, f = matrix
             points = " ".join(f"{a * x + c * y + e:.1f},{b * x + d * y + f:.1f}"
@@ -1013,13 +1277,13 @@ def benchmarks():
             box = (f'<svg viewBox="0 0 {fw} {fh}" preserveAspectRatio="none" aria-hidden="true" '
                    'style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none">'
                    f'<polygon points="{points}" fill="none" stroke="#2fbf71" stroke-width="{3 * fw / 200:.1f}"/></svg>')
-        image = (f'<a href="{url_for("frame_image", index=index)}" style="position:relative;display:block;line-height:0">'
+        image = (f'<a href="{url_for("frame_image", index=index)}" target="_blank" rel="noopener" style="position:relative;display:block;line-height:0">'
                  f'<img src="{url_for("frame_image", index=index, w=320)}" width="200" loading="lazy" '
                  f'alt="{html.escape(movie, quote=True)} frame {frame}">{box}</a>')
         return f"<figure>{image}<figcaption>{html.escape(caption)}<br>{html.escape(movie)} · frame {frame}</figcaption></figure>"
 
     def cell(rows: list[dict], metric: str) -> str:
-        return f"{sum(r[metric] for r in rows)}/{len(rows)}"
+        return f"{sum(bool(r.get(metric)) for r in rows)}/{len(rows)}"
 
     header = "".join(f"<th>{html.escape(systems[k]['label'])}</th>" for k in keys)
     summary = []
@@ -1028,37 +1292,51 @@ def benchmarks():
             f"<td>{cell([r for r in systems[k]['rows'] if kind in ('all', r['type'])], 'exact')} exact · "
             f"{cell([r for r in systems[k]['rows'] if kind in ('all', r['type'])], 'movie')} movie</td>"
             for k in keys)
-        name = "all" if kind == "all" else f'<a href="#{kind}">{kind}</a>'
+        name = "all" if kind == "all" else f'<a href="#{html.escape(kind, quote=True)}">{html.escape(kind)}</a>'
         summary.append(f"<tr><th>{name}</th>{cells}</tr>")
     timing = " · ".join(f"{html.escape(systems[k]['label'])}: {systems[k]['median_ms']:.0f} ms" for k in keys)
+
+    run_options = "".join(
+        f'<option value="{html.escape(p.stem, quote=True)}"{" selected" if p == run_path else ""}>'
+        f'{html.escape(p.stem)} · {html.escape(sd.name)} ({rep.get("queries", len(next(iter(rep["systems"].values()))["rows"]))} queries)</option>'
+        for p, rep, sd in reversed(runs)
+    )
+    run_selector = (
+        '<form action="/benchmarks" method="get" style="margin-bottom:14px">'
+        '<label for="benchmark-run">Benchmark run: </label>'
+        f'<select id="benchmark-run" name="run">{run_options}</select> '
+        '<button type="submit">Show</button></form>'
+    )
 
     sections = []
     for kind in types:
         items = []
         for n, row in enumerate(r for r in systems[keys[0]]["rows"] if r["type"] == kind):
             image = row["image"]
-            per_system = [next(r for r in systems[k]["rows"] if r["image"] == image) for k in keys]
-            query_url = url_for("benchmark_query", kind=kind, name=Path(image).name)
-            figures = [f'<figure><img src="{query_url}" width="200" alt="{kind} query {n + 1}">'
-                       f'<figcaption>query · {html.escape(kind)} #{n + 1}</figcaption></figure>',
-                       frame_figure(targets[image], "correct frame")]
-            for k, result in zip(keys, per_system):
-                if result["found"]:
+            query_url = url_for("benchmark_suite_query", suite=suite_dir.name, kind=kind, name=Path(image).name)
+            figures = [f'<figure><img src="{query_url}" width="200" loading="lazy" alt="{html.escape(kind, quote=True)} query {n + 1}">'
+                       f'<figcaption>query · {html.escape(kind)} #{n + 1}</figcaption></figure>']
+            if image in targets:
+                figures.append(frame_figure(targets[image], "correct frame"))
+            for k in keys:
+                result = rows_by_image[k].get(image)
+                if result and result.get("found"):
                     label = f"{systems[k]['label']}: {verdict(result)}"
                     if result.get("points"):
                         label += f" · {result['points']} matching points"
-                    figures.append(frame_figure(result["found"][0], label, BENCHMARK_SUITE / image,
+                    figures.append(frame_figure(result["found"][0], label, suite_dir / image,
                                                 result.get("matrix")))
             items.append(f'<div class="grid">{"".join(figures)}</div><hr>')
-        sections.append(f'<h2 id="{kind}">{kind}</h2>{"".join(items)}')
+        sections.append(f'<h2 id="{html.escape(kind, quote=True)}">{html.escape(kind)}</h2>{"".join(items)}')
 
     movies = ", ".join(m.replace("_", " ") for m in manifest["movies"])
     return page(
         "Benchmarks",
-        f'<p>{report["queries"]} test images in {len(types)} types, made only from validation movies '
+        run_selector
+        + f'<p>{report["queries"]} test images in {len(types)} types ({html.escape(suite_dir.name)}), made only from validation movies '
         f'that no model trained on: {html.escape(movies)}. Each row shows the query, the correct frame, '
         'and every system’s top match.</p>'
-        f'<p class="muted small">Run {html.escape(runs[-1].stem)} · median search time: {timing}</p>'
+        f'<p class="muted small">Run {html.escape(run_path.stem)} · median search time: {timing}</p>'
         f'<table><tr><th>query type</th>{header}</tr>{"".join(summary)}</table>'
         '<p class="muted small" style="margin-top:12px">✓ exact frame · ≈ same moment (within 1 second) · ~ right movie, wrong moment · ✗ wrong movie. '
         'The green box shows where feature matching placed the query in the site’s top match.</p>'
@@ -1066,13 +1344,27 @@ def benchmarks():
     )
 
 
-@app.get("/benchmarks/query/<kind>/<name>")
-def benchmark_query(kind: str, name: str):
-    # Serve one benchmark query image from the suite folder.
-    path = (BENCHMARK_SUITE / kind / name).resolve()
-    if path.parent.parent != BENCHMARK_SUITE.resolve() or path.suffix != ".jpg" or not path.is_file():
+def _serve_benchmark_query(suite_dir: Path, kind: str, name: str):
+    bench_root = BENCHMARK_ROOT.resolve()
+    resolved_suite = suite_dir.resolve()
+    if resolved_suite.parent != bench_root:
+        return jsonify(error="Query image not found."), 404
+    path = (resolved_suite / kind / name).resolve()
+    if path.parent.parent != resolved_suite or path.suffix.lower() not in BENCHMARK_IMAGE_SUFFIXES or not path.is_file():
         return jsonify(error="Query image not found."), 404
     return send_file(path, conditional=True, max_age=0)
+
+
+@app.get("/benchmarks/query/<kind>/<name>")
+def benchmark_query(kind: str, name: str):
+    # Serve one benchmark query image from the default validation suite folder.
+    return _serve_benchmark_query(BENCHMARK_SUITE, kind, name)
+
+
+@app.get("/benchmarks/query/<suite>/<kind>/<name>")
+def benchmark_suite_query(suite: str, kind: str, name: str):
+    # Serve one benchmark query image from a validated benchmark suite folder.
+    return _serve_benchmark_query(BENCHMARK_ROOT / suite, kind, name)
 
 
 @app.errorhandler(413)

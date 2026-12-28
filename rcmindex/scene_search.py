@@ -4,27 +4,31 @@ curtain_ml/scene_modal.py embeds every 8th frame of every film with DINOv2
 (pretrained or fine-tuned scene-v2-base-lora) into <dir>/vectors.npy (fp16) or
 <dir>/vectors_i8.npy (pre-whitened int8) plus <dir>/frames.json ([film, frame
 file] a row, grouped by film), optional <dir>/whitening.npz (ZCA power-whitening
-mean, W, i8_scale), and optional <dir>/scene.faiss (IVF2048,PQ96x4fs, ~82 MB).
+mean, W, i8_scale), and optional <dir>/scene.faiss (IVF2048,PQ96x4fs, ~92 MB).
 
 When scene.faiss + vectors_i8.npy are present on CPU, vectors_i8.npy is memory-
 mapped (saving ~1.1 GB RAM), scene.faiss pulls the top-1000 candidate frames in
 ~1.3 ms (220x faster than brute-force), and exact INT8 reranking preserves 100%
 of brute-force accuracy.
 
-A query trims black bars and batches [trimmed, horizontally flipped] through
-DINOv2 in one forward pass, applies ZCA whitening to each view, and averages
-them into a single query vector.
+Optional face fusion (CURTAIN_FACE_INDEX -> rcmindex/face_search.py): runs
+ArcFace (buffalo_l) in parallel with DINOv2 on CPU and fuses multi-face actor
+similarity with scene similarity. Optional targeted DISK+LightGlue tie-breaker
+(CURTAIN_SCENE_LIGHTGLUE=1) runs only on ambiguous no-face ties (margin < 0.05).
 
-Benchmarks on all 655 held-out web stills (2026-12-25, dense-8):
-- Pretrained DINOv2 ViT-B/14 (raw):               web-misses #1 120/180 (66.7%), online-v1 #1 419/475 (88.2%)
-- scene-v2-base-lora + ZCA(0.25) + TTA + IVF-PQ:  web-misses #1 132/180 (73.3%), online-v1 #1 429/475 (90.3%), 1.3 ms scan
+Benchmarks on all 655 held-out web stills (2026-12-28, 967 films, dense-8):
+- Pretrained DINOv2 ViT-B/14 (raw):            web-misses #1 120/180 (66.7%), online-v1 #1 419/475 (88.2%)
+- scene-v2-base-lora + ZCA(0.25) + TTA:        web-misses #1 131/180 (72.8%), online-v1 #1 427/475 (89.9%)
+- + ArcFace 967-film fusion (37 MB, +0 lost):  web-misses #1 165/180 (91.7%), online-v1 #1 437/475 (92.0%)
 """
 
 from __future__ import annotations
 
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 import torch
@@ -38,6 +42,7 @@ MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 SCENE_NPROBE = int(os.environ.get("CURTAIN_SCENE_NPROBE", 256))
 SCENE_CANDIDATES = int(os.environ.get("CURTAIN_SCENE_CANDIDATES", 1000))
+SCENE_LIGHTGLUE = os.environ.get("CURTAIN_SCENE_LIGHTGLUE", "0") == "1"
 
 
 def trim_bars(image: Image.Image, thresh: int = 16) -> Image.Image:
@@ -55,8 +60,80 @@ def trim_bars(image: Image.Image, thresh: int = 16) -> Image.Image:
     return image.crop((x0, y0, x1, y1))
 
 
+class _LightGlueReranker:
+    """Lazy-loaded DISK(512, 480px) + LightGlue('disk') tie-breaker for ambiguous no-face stills."""
+
+    def __init__(self):
+        import kornia.feature as KF
+
+        self.disk = KF.DISK.from_pretrained("depth").eval()
+        self.lg = KF.LightGlue("disk").eval()
+
+    @staticmethod
+    def _to_tensor(rgb: np.ndarray, max_side: int = 480) -> tuple[torch.Tensor, tuple[int, int]]:
+        import cv2
+
+        h, w = rgb.shape[:2]
+        sc = min(1.0, max_side / max(h, w))
+        if sc < 1.0:
+            rgb = cv2.resize(rgb, (max(32, int(round(w * sc))), max(32, int(round(h * sc)))), interpolation=cv2.INTER_AREA)
+        t = torch.from_numpy(rgb).permute(2, 0, 1).float().div_(255.0)[None]
+        return t, (rgb.shape[1], rgb.shape[0])
+
+    @torch.inference_mode()
+    def rerank(
+        self,
+        image: Image.Image,
+        candidates: list[tuple[str, float, str]],
+        frame_path_fn: Callable[[str, str], Path | None],
+        max_cands: int = 8,
+        weight: float = 0.005,
+        early_inliers: int = 35,
+    ) -> list[tuple[str, float, str]]:
+        import cv2
+
+        head = candidates[:max_cands]
+        tail = candidates[max_cands:]
+        q_rgb = np.asarray(image.convert("RGB"))
+        qt, qsz = self._to_tensor(q_rgb)
+        qf = self.disk(qt, 512, pad_if_not_divisible=True)[0]
+        qk_np = qf.keypoints.numpy()
+
+        rescored = []
+        hit_early = False
+        for idx, (film, score, fn) in enumerate(head):
+            if hit_early:
+                rescored.append((score, film, fn))
+                continue
+            fp = frame_path_fn(film, fn)
+            if fp is None or not fp.exists():
+                rescored.append((score, film, fn))
+                continue
+            bgr = cv2.imread(str(fp))
+            if bgr is None:
+                rescored.append((score, film, fn))
+                continue
+            ct, csz = self._to_tensor(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+            cf = self.disk(ct, 512, pad_if_not_divisible=True)[0]
+            out = self.lg({
+                "image0": {"keypoints": qf.keypoints[None], "descriptors": qf.descriptors[None], "image_size": torch.tensor([qsz])},
+                "image1": {"keypoints": cf.keypoints[None], "descriptors": cf.descriptors[None], "image_size": torch.tensor([csz])},
+            })
+            matches = out["matches"][0].numpy()
+            inliers = 0
+            if len(matches) >= 6:
+                _, mask = cv2.findFundamentalMat(qk_np[matches[:, 0]], cf.keypoints.numpy()[matches[:, 1]], cv2.FM_RANSAC, 3.0, 0.99)
+                inliers = int(mask.sum()) if mask is not None else 0
+            bonus = weight * inliers if inliers >= 8 else 0.0
+            rescored.append((score + bonus, film, fn))
+            if inliers >= early_inliers:
+                hit_early = True
+        rescored.sort(key=lambda x: -x[0])
+        return [(film, sc, fn) for sc, film, fn in rescored] + tail
+
+
 class SceneSearch:
-    def __init__(self, index_dir: Path, model: str = "pretrained"):
+    def __init__(self, index_dir: Path, model: str = "pretrained", face_index: Path | None = None):
         """model: "pretrained" or a scene_modal checkpoint (scene.pt)."""
         import timm
 
@@ -87,7 +164,7 @@ class SceneSearch:
             self._faiss_index = faiss.read_index(str(faiss_path))
             if hasattr(self._faiss_index, "nprobe"):
                 self._faiss_index.nprobe = SCENE_NPROBE
-            # Memory-map INT8 bank (~1.15 GB stays on disk; rerank touches only ~1000 rows)
+            # Memory-map INT8 bank (~1.2 GB stays on disk; rerank touches only ~1000 rows)
             self._vectors_i8 = np.load(i8_path, mmap_mode="r")
             dim = self._vectors_i8.shape[1]
         elif i8_path.exists():
@@ -103,7 +180,6 @@ class SceneSearch:
             if self.device.type == "cuda":
                 self._vectors_gpu = torch.from_numpy(np.ascontiguousarray(raw_vectors, dtype=np.float16)).to(self.device)
             else:
-                # Keep fp16 in host RAM (half the memory) and widen per L3-sized chunk on search.
                 self._vectors_cpu = np.ascontiguousarray(raw_vectors, dtype=np.float16)
 
         backbone = BACKBONES[dim]
@@ -126,6 +202,15 @@ class SceneSearch:
         self._film_of = film_of
         self.spans = np.searchsorted(film_of, np.arange(len(self.films) + 1))
         self.frame_files = [name for _, name in frames]
+
+        self.face = None
+        self._face_pool: ThreadPoolExecutor | None = None
+        if face_index is not None and Path(face_index).exists():
+            from rcmindex.face_search import FaceSearch
+            self.face = FaceSearch(Path(face_index))
+            self._face_pool = ThreadPoolExecutor(max_workers=1)
+
+        self._lightglue: _LightGlueReranker | None = None
 
     def _prep(self, image: Image.Image) -> np.ndarray:
         small = image.convert("RGB").resize((SIZE, SIZE), Image.Resampling.BILINEAR, reducing_gap=2.0)
@@ -154,28 +239,24 @@ class SceneSearch:
         q = vecs.mean(axis=0)
         return (q / max(float(np.linalg.norm(q)), 1e-8)).astype(np.float32)
 
-    def search(self, image: Image.Image, top: int = 20) -> list[tuple[str, float, str]]:
-        """[(film, score, its best frame's file)] best first."""
-        q = self.embed(image)
+    def _scene_film_scores(self, q: np.ndarray, top_films: int) -> dict[str, tuple[float, str]]:
+        """Return {film: (scene_score, best_frame_file)} for the best candidate films."""
         if self._faiss_index is not None:
             _, I = self._faiss_index.search(np.ascontiguousarray(q[None], dtype=np.float32), SCENE_CANDIDATES)
             valid = I[0][I[0] >= 0]
             if len(valid) == 0:
-                return []
+                return {}
             q_scaled = q * np.float32(1.0 / self._i8_scale)
             exact = np.asarray(self._vectors_i8[valid], dtype=np.float32) @ q_scaled
             order = np.argsort(-exact)
-            out: list[tuple[str, float, str]] = []
-            seen: set[int] = set()
+            out: dict[str, tuple[float, str]] = {}
             for pos in order:
                 idx = int(valid[pos])
-                fid = int(self._film_of[idx])
-                if fid in seen:
-                    continue
-                seen.add(fid)
-                out.append((self.films[fid], float(exact[pos]), self.frame_files[idx]))
-                if len(out) >= top:
-                    break
+                film = self.films[int(self._film_of[idx])]
+                if film not in out:
+                    out[film] = (float(exact[pos]), self.frame_files[idx])
+                    if len(out) >= top_films:
+                        break
             return out
 
         if self._vectors_gpu is not None:
@@ -199,8 +280,45 @@ class SceneSearch:
                 end = min(start + chunk, n)
                 sims[start:end] = (torch.from_numpy(self._vectors_cpu[start:end]).float() @ q_t).numpy()
         best = np.maximum.reduceat(sims, self.spans[:-1])
-        out = []
-        for f in np.argsort(-best)[:top]:
+        out = {}
+        for f in np.argsort(-best)[:top_films]:
             a, b = self.spans[f], self.spans[f + 1]
-            out.append((self.films[f], float(best[f]), self.frame_files[a + int(sims[a:b].argmax())]))
+            out[self.films[f]] = (float(best[f]), self.frame_files[a + int(sims[a:b].argmax())])
         return out
+
+    def search(
+        self,
+        image: Image.Image,
+        top: int = 20,
+        frame_path_fn: Callable[[str, str], Path | None] | None = None,
+    ) -> list[tuple[str, float, str]]:
+        """[(film, score, its best frame's file)] best first."""
+        face_future = self._face_pool.submit(self.face.search, image) if self.face is not None else None
+        q = self.embed(image)
+        # Pull extra candidate films when face fusion is active so lower-ranked DINOv2 hits fuse cleanly
+        scene_map = self._scene_film_scores(q, top_films=max(top, 200 if face_future is not None else top))
+        face_map = face_future.result() if face_future is not None else {}
+
+        if not face_map:
+            ranked = sorted(((film, sc, fn) for film, (sc, fn) in scene_map.items()), key=lambda x: -x[1])[:top]
+        else:
+            combined: list[tuple[str, float, str]] = []
+            all_films = set(scene_map) | set(face_map)
+            for film in all_films:
+                s_sc, s_fn = scene_map.get(film, (0.0, ""))
+                f_bonus, f_fn = face_map.get(film, (0.0, ""))
+                frame_file = s_fn or f_fn
+                if frame_file:
+                    combined.append((film, s_sc + f_bonus, frame_file))
+            combined.sort(key=lambda x: -x[1])
+            ranked = combined[:top]
+
+        # Targeted LightGlue tie-breaker only on ambiguous no-face ties (margin < 0.05)
+        if SCENE_LIGHTGLUE and frame_path_fn is not None and len(ranked) >= 2:
+            top1_f_bonus = face_map.get(ranked[0][0], (0.0, ""))[0] if face_map else 0.0
+            margin = ranked[0][1] - ranked[1][1]
+            if top1_f_bonus < 0.08 and margin < 0.05:
+                if self._lightglue is None:
+                    self._lightglue = _LightGlueReranker()
+                ranked = self._lightglue.rerank(image, ranked, frame_path_fn)
+        return ranked
